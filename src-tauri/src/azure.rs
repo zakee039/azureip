@@ -1,0 +1,1641 @@
+use chrono::{Datelike, Local, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use crate::config::{
+    currency_code_to_symbol, AppConfig, AzureTargetConfig, BillingSnapshot, CREATE_NO_WINDOW,
+};
+
+const AZURE_CLI_MSI_URL: &str = "https://aka.ms/installazurecliwindowsx64";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AzureCliInfo {
+    pub installed: bool,
+    pub az_path: String,
+    pub python_exe: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AzureAccountInfo {
+    pub logged_in: bool,
+    pub user_name: String,
+    pub user_type: String,
+    pub subscription_id: String,
+    pub subscription_name: String,
+    pub tenant_id: String,
+    pub state: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AzureSubscriptionItem {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AzureVmItem {
+    pub name: String,
+    pub resource_group: String,
+    pub location: String,
+    pub power_state: String,
+    pub public_ips: String,
+    pub vm_size: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmNetworkInfo {
+    pub resource_group: String,
+    pub vm_name: String,
+    pub power_state: String,
+    pub location: String,
+    pub nic_name: String,
+    pub ip_config_name: String,
+    pub pip_name: String,
+    pub current_ip: String,
+    pub sku_name: String,
+    pub sku_tier: String,
+    pub allocation_method: String,
+    pub zones: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrphanPipItem {
+    pub name: String,
+    pub resource_group: String,
+    pub ip_address: String,
+    pub sku: String,
+    pub location: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceCodeNotice {
+    pub url: String,
+    pub code: String,
+    pub raw_message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwapOutcome {
+    pub old_ip: String,
+    pub new_ip: String,
+    pub old_pip_name: String,
+    pub new_pip_name: String,
+    pub old_pip_deleted: bool,
+    pub updated_target: AzureTargetConfig,
+    pub message: String,
+}
+
+fn find_az_binaries() -> Option<(String, String)> {
+    let known_roots = [
+        PathBuf::from(r"C:\Program Files\Microsoft SDKs\Azure\CLI2"),
+        PathBuf::from(r"C:\Program Files (x86)\Microsoft SDKs\Azure\CLI2"),
+    ];
+    for root in &known_roots {
+        let az_cmd = root.join("wbin").join("az.cmd");
+        let py_exe = root.join("python.exe");
+        if az_cmd.is_file() {
+            let py = if py_exe.is_file() {
+                py_exe.to_string_lossy().to_string()
+            } else {
+                String::new()
+            };
+            return Some((az_cmd.to_string_lossy().to_string(), py));
+        }
+    }
+
+    // Fallback: search PATH using where.exe
+    let out = Command::new("where.exe")
+        .arg("az.cmd")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| {
+            Command::new("where.exe")
+                .arg("az")
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        })?;
+
+    let first = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .to_string();
+    let p = PathBuf::from(&first);
+    let py = p
+        .parent()
+        .and_then(|wbin| wbin.parent())
+        .map(|root| root.join("python.exe"))
+        .filter(|py| py.is_file())
+        .map(|py| py.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Some((first, py))
+}
+
+fn build_az_command(az_path: &str, python_exe: &str, args: &[&str], direct_proxy: &str) -> Command {
+    let mut cmd = if !python_exe.is_empty() && Path::new(python_exe).is_file() {
+        let mut c = Command::new(python_exe);
+        c.args(["-IBm", "azure.cli"]).args(args);
+        c.env("AZ_INSTALLER", "MSI");
+        c
+    } else {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", az_path]).args(args);
+        c
+    };
+
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .env("AZURE_CORE_NO_COLOR", "true")
+        .env("AZURE_CORE_COLLECT_TELEMETRY", "false")
+        .env("AZURE_CORE_LOGIN_EXPERIENCE_V2", "off")
+        .env("PYTHONUNBUFFERED", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1");
+
+    let proxy = direct_proxy.trim();
+    if !proxy.is_empty() {
+        cmd.env("HTTP_PROXY", proxy)
+            .env("HTTPS_PROXY", proxy)
+            .env("ALL_PROXY", proxy)
+            .env("http_proxy", proxy)
+            .env("https_proxy", proxy)
+            .env("all_proxy", proxy)
+            .env("NO_PROXY", "127.0.0.1,localhost,::1")
+            .env("no_proxy", "127.0.0.1,localhost,::1");
+    } else {
+        cmd.env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy");
+    }
+    cmd
+}
+
+pub fn run_az(args: &[&str], direct_proxy: &str) -> Result<String, String> {
+    let (az_path, python_exe) =
+        find_az_binaries().ok_or_else(|| "未检测到 Azure CLI，请先在「Azure CLI」页一键安装".to_string())?;
+    let mut cmd = build_az_command(&az_path, &python_exe, args, direct_proxy);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("无法执行 Azure CLI: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        let err_line = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty() && !l.trim().starts_with("WARNING:"))
+            .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
+            .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
+            .unwrap_or("Azure CLI 执行失败");
+        Err(err_line.to_string())
+    }
+}
+
+pub fn detect_azure_cli(direct_proxy: &str) -> AzureCliInfo {
+    let Some((az_path, python_exe)) = find_az_binaries() else {
+        return AzureCliInfo::default();
+    };
+
+    let version = run_az(&["version", "-o", "json"], direct_proxy)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["azure-cli"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "已安装".into());
+
+    AzureCliInfo {
+        installed: true,
+        az_path,
+        python_exe,
+        version,
+    }
+}
+
+pub fn install_azure_cli<F>(direct_proxy: &str, mut on_progress: F) -> Result<String, String>
+where
+    F: FnMut(&str),
+{
+    on_progress("正在连接微软官方源下载 Azure CLI 64位 MSI...");
+
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600));
+    let proxy_str = direct_proxy.trim();
+    if !proxy_str.is_empty() {
+        let proxy = ureq::Proxy::new(proxy_str).map_err(|e| format!("直连代理格式无效: {}", e))?;
+        builder = builder.proxy(proxy);
+    }
+    let agent = builder.build();
+
+    let resp = agent
+        .get(AZURE_CLI_MSI_URL)
+        .call()
+        .map_err(|e| format!("下载 Azure CLI 安装包失败: {}", e))?;
+
+    let total_bytes: u64 = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    let msi_path = std::env::temp_dir().join("azure-cli-latest-x64.msi");
+    let mut file = fs::File::create(&msi_path)
+        .map_err(|e| format!("无法创建临时安装包文件: {}", e))?;
+
+    let mut reader = resp.into_reader();
+    let mut buf = [0u8; 65536];
+    let mut downloaded: u64 = 0;
+    let mut last_reported_mb: u64 = 0;
+    let mut header_sig = [0u8; 4];
+    let mut header_filled = 0usize;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("下载流读取失败: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        if header_filled < 4 {
+            let need = (4 - header_filled).min(n);
+            header_sig[header_filled..header_filled + need].copy_from_slice(&buf[..need]);
+            header_filled += need;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("写入安装包失败: {}", e))?;
+        downloaded += n as u64;
+        let cur_mb = downloaded / (1024 * 1024);
+        if cur_mb >= last_reported_mb + 10 {
+            last_reported_mb = cur_mb;
+            if total_bytes > 0 {
+                let total_mb = total_bytes / (1024 * 1024);
+                on_progress(&format!("已下载 {} MB / {} MB ...", cur_mb, total_mb));
+            } else {
+                on_progress(&format!("已下载 {} MB ...", cur_mb));
+            }
+        }
+    }
+    drop(file);
+
+    // Verify OLE compound document header for MSI (D0 CF 11 E0)
+    if header_filled < 4 || header_sig != [0xD0, 0xCF, 0x11, 0xE0] {
+        let _ = fs::remove_file(&msi_path);
+        return Err("下载到的文件不是有效的 MSI 安装包，请检查网络或代理设置".into());
+    }
+
+    on_progress(&format!(
+        "下载完成 ({:.1} MB)，正在调用 msiexec 安装（请在弹出的 UAC 窗口点允许）...",
+        downloaded as f64 / (1024.0 * 1024.0)
+    ));
+
+    let msi_escaped = msi_path.to_string_lossy().replace('\'', "''");
+    let ps = format!(
+        "$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '{}', '/qb', '/norestart') -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        msi_escaped
+    );
+
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("启动 MSI 安装器失败: {}", e))?;
+
+    let _ = fs::remove_file(&msi_path);
+
+    let code = out.status.code().unwrap_or(-1);
+    if code == 0 || code == 3010 {
+        let info = detect_azure_cli(direct_proxy);
+        if info.installed {
+            Ok(format!("Azure CLI v{} 安装完成", info.version))
+        } else {
+            Ok("MSI 安装已完成，请点击刷新检测路径".into())
+        }
+    } else if code == 1602 {
+        Err("已取消安装".into())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!("MSI 安装退出码 {} {}", code, err))
+    }
+}
+
+pub fn get_account(direct_proxy: &str) -> AzureAccountInfo {
+    match run_az(&["account", "show", "-o", "json"], direct_proxy) {
+        Ok(out) => match serde_json::from_str::<Value>(&out) {
+            Ok(v) => AzureAccountInfo {
+                logged_in: true,
+                user_name: v["user"]["name"].as_str().unwrap_or("").to_string(),
+                user_type: v["user"]["type"].as_str().unwrap_or("").to_string(),
+                subscription_id: v["id"].as_str().unwrap_or("").to_string(),
+                subscription_name: v["name"].as_str().unwrap_or("").to_string(),
+                tenant_id: v["tenantId"].as_str().unwrap_or("").to_string(),
+                state: v["state"].as_str().unwrap_or("").to_string(),
+                error: String::new(),
+            },
+            Err(e) => AzureAccountInfo {
+                logged_in: false,
+                error: format!("解析账号 JSON 失败: {}", e),
+                ..Default::default()
+            },
+        },
+        Err(e) => AzureAccountInfo {
+            logged_in: false,
+            error: e,
+            ..Default::default()
+        },
+    }
+}
+
+fn friendly_login_error(raw: &str) -> String {
+    if raw.contains("No subscriptions found for") {
+        format!(
+            "{}（请确认登录了持有学生订阅的微软/学校账号；若订阅在特定目录，请在上方填写租户 ID 或目录域名后再登录）",
+            raw
+        )
+    } else {
+        raw.to_string()
+    }
+}
+
+pub fn login_browser(
+    direct_proxy: &str,
+    tenant: &str,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+) -> Result<AzureAccountInfo, String> {
+    let (az_path, python_exe) =
+        find_az_binaries().ok_or_else(|| "未检测到 Azure CLI，请先安装".to_string())?;
+
+    let mut owned_args: Vec<String> = vec!["login".into(), "--only-show-errors".into(), "-o".into(), "json".into()];
+    if !tenant.trim().is_empty() {
+        owned_args.push("--tenant".into());
+        owned_args.push(tenant.trim().to_string());
+    }
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+
+    let mut cmd = build_az_command(&az_path, &python_exe, &arg_refs, direct_proxy);
+    // Disable Windows WAM broker so az opens the real web browser and lets the user pick any account/tenant.
+    cmd.env("AZURE_CORE_ENABLE_BROKER_ON_WINDOWS", "false")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动浏览器登录: {}", e))?;
+    if let Ok(mut g) = active_pid.lock() {
+        *g = Some(child.id());
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("等待浏览器登录失败: {}", e))?;
+    if let Ok(mut g) = active_pid.lock() {
+        *g = None;
+    }
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let err_line = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty() && !l.trim().starts_with("WARNING:"))
+            .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
+            .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
+            .unwrap_or("浏览器登录被取消或失败");
+        return Err(friendly_login_error(err_line));
+    }
+
+    let acc = get_account(direct_proxy);
+    if acc.logged_in {
+        Ok(acc)
+    } else {
+        Err(format!("登录完成但未读取到订阅信息: {}", acc.error))
+    }
+}
+
+pub fn login_device_code<F>(
+    direct_proxy: &str,
+    tenant: &str,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    mut on_code: F,
+) -> Result<AzureAccountInfo, String>
+where
+    F: FnMut(DeviceCodeNotice),
+{
+    let (az_path, python_exe) =
+        find_az_binaries().ok_or_else(|| "未检测到 Azure CLI，请先安装".to_string())?;
+
+    let mut owned_args: Vec<String> = vec![
+        "login".into(),
+        "--use-device-code".into(),
+        "-o".into(),
+        "json".into(),
+    ];
+    if !tenant.trim().is_empty() {
+        owned_args.push("--tenant".into());
+        owned_args.push(tenant.trim().to_string());
+    }
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+
+    let mut cmd = build_az_command(&az_path, &python_exe, &arg_refs, direct_proxy);
+    cmd.env("AZURE_CORE_ENABLE_BROKER_ON_WINDOWS", "false")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动设备码登录: {}", e))?;
+    if let Ok(mut g) = active_pid.lock() {
+        *g = Some(child.id());
+    }
+
+    let stderr = child.stderr.take().ok_or("无法读取登录输出")?;
+    let reader = BufReader::new(stderr);
+    let mut err_lines = Vec::new();
+    let mut notified = false;
+
+    for line in reader.lines().flatten() {
+        let trimmed = line.trim().to_string();
+        if !trimmed.is_empty() {
+            err_lines.push(trimmed.clone());
+        }
+        if !notified
+            && (trimmed.contains("enter the code ")
+                || trimmed.contains("/device")
+                || trimmed.contains("devicelogin"))
+        {
+            let code = extract_device_code(&trimmed);
+            if !code.is_empty() {
+                let url = extract_device_url(&trimmed);
+                notified = true;
+                on_code(DeviceCodeNotice {
+                    url,
+                    code,
+                    raw_message: trimmed,
+                });
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待设备码登录失败: {}", e))?;
+    if let Ok(mut g) = active_pid.lock() {
+        *g = None;
+    }
+
+    if !status.success() {
+        let msg = err_lines
+            .iter()
+            .rev()
+            .find(|l| {
+                !l.starts_with("WARNING:")
+                    && !l.contains("To sign in, use a web browser")
+            })
+            .cloned()
+            .unwrap_or_else(|| "设备码登录已取消或超时".into());
+        return Err(friendly_login_error(&msg));
+    }
+
+    let acc = get_account(direct_proxy);
+    if acc.logged_in {
+        Ok(acc)
+    } else {
+        Err("授权完成但无法获取默认订阅".into())
+    }
+}
+
+pub fn cancel_active_login(active_pid: &Arc<Mutex<Option<u32>>>) -> bool {
+    let pid = active_pid.lock().ok().and_then(|mut g| g.take());
+    if let Some(id) = pid {
+        let _ = Command::new("taskkill.exe")
+            .args(["/PID", &id.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        true
+    } else {
+        false
+    }
+}
+
+fn extract_device_url(line: &str) -> String {
+    for tok in line.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| c == '.' || c == ',' || c == ')' || c == '(');
+        if clean.starts_with("https://") || clean.starts_with("http://") {
+            return clean.to_string();
+        }
+    }
+    "https://login.microsoft.com/device".into()
+}
+
+fn extract_device_code(line: &str) -> String {
+    if let Some(idx) = line.find("enter the code ") {
+        let rest = &line[idx + "enter the code ".len()..];
+        let token = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        if !token.is_empty() {
+            return token.to_string();
+        }
+    }
+    // Fallback: look for an 8-12 char uppercase alphanumeric token
+    for tok in line.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if (8..=12).contains(&clean.len())
+            && clean.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && clean.chars().any(|c| c.is_ascii_digit())
+            && clean.chars().any(|c| c.is_ascii_uppercase())
+        {
+            return clean.to_string();
+        }
+    }
+    String::new()
+}
+
+pub fn logout(direct_proxy: &str) -> Result<String, String> {
+    let _ = run_az(&["logout"], direct_proxy)?;
+    Ok("已退出 Azure 登录".into())
+}
+
+pub fn list_subscriptions(direct_proxy: &str) -> Result<Vec<AzureSubscriptionItem>, String> {
+    let out = run_az(&["account", "list", "-o", "json"], direct_proxy)?;
+    let arr: Vec<Value> = serde_json::from_str(&out).map_err(|e| format!("解析订阅列表失败: {}", e))?;
+    Ok(arr
+        .into_iter()
+        .map(|v| AzureSubscriptionItem {
+            id: v["id"].as_str().unwrap_or("").to_string(),
+            name: v["name"].as_str().unwrap_or("").to_string(),
+            state: v["state"].as_str().unwrap_or("").to_string(),
+            is_default: v["isDefault"].as_bool().unwrap_or(false),
+        })
+        .collect())
+}
+
+pub fn set_subscription(sub_id: &str, direct_proxy: &str) -> Result<AzureAccountInfo, String> {
+    let _ = run_az(&["account", "set", "--subscription", sub_id], direct_proxy)?;
+    Ok(get_account(direct_proxy))
+}
+
+pub fn list_vms(direct_proxy: &str) -> Result<Vec<AzureVmItem>, String> {
+    let out = run_az(&["vm", "list", "-d", "-o", "json"], direct_proxy)?;
+    let arr: Vec<Value> = serde_json::from_str(&out).map_err(|e| format!("解析 VM 列表失败: {}", e))?;
+    Ok(arr
+        .into_iter()
+        .map(|v| AzureVmItem {
+            name: v["name"].as_str().unwrap_or("").to_string(),
+            resource_group: v["resourceGroup"].as_str().unwrap_or("").to_string(),
+            location: v["location"].as_str().unwrap_or("").to_string(),
+            power_state: v["powerState"].as_str().unwrap_or("").to_string(),
+            public_ips: v["publicIps"].as_str().unwrap_or("").to_string(),
+            vm_size: v["hardwareProfile"]["vmSize"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+        })
+        .collect())
+}
+
+pub fn inspect_vm_network(
+    rg: &str,
+    vm_name: &str,
+    saved: &AzureTargetConfig,
+    direct_proxy: &str,
+) -> Result<VmNetworkInfo, String> {
+    let vm_out = run_az(&["vm", "show", "-g", rg, "-n", vm_name, "-d", "-o", "json"], direct_proxy)?;
+    let vm_val: Value = serde_json::from_str(&vm_out).map_err(|e| format!("解析 VM 详情失败: {}", e))?;
+
+    let power_state = vm_val["powerState"].as_str().unwrap_or("").to_string();
+    let vm_location = vm_val["location"].as_str().unwrap_or("").to_string();
+    let vm_zones: Vec<String> = vm_val["zones"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|z| z.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let nic_id = vm_val["networkProfile"]["networkInterfaces"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|n| n["primary"].as_bool() == Some(true))
+                .or_else(|| arr.first())
+        })
+        .and_then(|n| n["id"].as_str())
+        .ok_or_else(|| "无法读取 VM 网卡 ID".to_string())?;
+
+    let nic_out = run_az(&["network", "nic", "show", "--ids", nic_id, "-o", "json"], direct_proxy)?;
+    let nic_val: Value = serde_json::from_str(&nic_out).map_err(|e| format!("解析网卡失败: {}", e))?;
+
+    let nic_name = nic_val["name"].as_str().unwrap_or("").to_string();
+    let ip_cfg = nic_val["ipConfigurations"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|c| c["primary"].as_bool() == Some(true))
+                .or_else(|| arr.first())
+        })
+        .ok_or_else(|| "网卡没有 IP 配置".to_string())?;
+
+    let ip_config_name = ip_cfg["name"].as_str().unwrap_or("ipconfig1").to_string();
+    let pip_id = ip_cfg["publicIPAddress"]["id"].as_str().unwrap_or("");
+
+    let mut pip_name = String::new();
+    let mut current_ip = String::new();
+    let mut sku_name = if saved.sku_name.is_empty() {
+        "Standard".to_string()
+    } else {
+        saved.sku_name.clone()
+    };
+    let mut sku_tier = if saved.sku_tier.is_empty() {
+        "Regional".to_string()
+    } else {
+        saved.sku_tier.clone()
+    };
+    let mut allocation_method = "Static".to_string();
+    let mut zones = if !saved.zones.is_empty() {
+        saved.zones.clone()
+    } else {
+        vm_zones
+    };
+    let mut location = if !vm_location.is_empty() {
+        vm_location
+    } else {
+        saved.location.clone()
+    };
+
+    if !pip_id.is_empty() {
+        let pip_out = run_az(
+            &["network", "public-ip", "show", "--ids", pip_id, "-o", "json"],
+            direct_proxy,
+        )?;
+        let pip_val: Value = serde_json::from_str(&pip_out).map_err(|e| format!("解析公网 IP 失败: {}", e))?;
+        pip_name = pip_val["name"].as_str().unwrap_or("").to_string();
+        current_ip = pip_val["ipAddress"].as_str().unwrap_or("").to_string();
+        if let Some(s) = pip_val["sku"]["name"].as_str() {
+            sku_name = s.to_string();
+        }
+        if let Some(t) = pip_val["sku"]["tier"].as_str() {
+            sku_tier = t.to_string();
+        }
+        if let Some(m) = pip_val["publicIPAllocationMethod"].as_str() {
+            allocation_method = m.to_string();
+        }
+        if let Some(l) = pip_val["location"].as_str() {
+            location = l.to_string();
+        }
+        zones = pip_val["zones"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|z| z.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
+    Ok(VmNetworkInfo {
+        resource_group: rg.to_string(),
+        vm_name: vm_name.to_string(),
+        power_state,
+        location,
+        nic_name,
+        ip_config_name,
+        pip_name,
+        current_ip,
+        sku_name,
+        sku_tier,
+        allocation_method,
+        zones,
+    })
+}
+
+pub fn list_orphan_pips(rg: &str, direct_proxy: &str) -> Result<Vec<OrphanPipItem>, String> {
+    let args: Vec<&str> = if rg.trim().is_empty() {
+        vec!["network", "public-ip", "list", "-o", "json"]
+    } else {
+        vec!["network", "public-ip", "list", "-g", rg, "-o", "json"]
+    };
+    let out = run_az(&args, direct_proxy)?;
+    let arr: Vec<Value> = serde_json::from_str(&out).map_err(|e| format!("解析公网 IP 列表失败: {}", e))?;
+    Ok(arr
+        .into_iter()
+        .filter(|v| v["ipConfiguration"].is_null())
+        .map(|v| OrphanPipItem {
+            name: v["name"].as_str().unwrap_or("").to_string(),
+            resource_group: v["resourceGroup"].as_str().unwrap_or("").to_string(),
+            ip_address: v["ipAddress"].as_str().unwrap_or("未分配").to_string(),
+            sku: v["sku"]["name"].as_str().unwrap_or("").to_string(),
+            location: v["location"].as_str().unwrap_or("").to_string(),
+        })
+        .collect())
+}
+
+pub fn delete_pip(rg: &str, name: &str, direct_proxy: &str) -> Result<(), String> {
+    let _ = run_az(
+        &["network", "public-ip", "delete", "-g", rg, "-n", name],
+        direct_proxy,
+    )?;
+    Ok(())
+}
+
+fn derive_pip_base_prefix(pip_name: &str, vm_name: &str) -> String {
+    let raw = if !pip_name.trim().is_empty() {
+        pip_name.trim()
+    } else {
+        vm_name.trim()
+    };
+    // Strip previous timestamp suffix like -1229001530 (10 digits) or -20261229001530 (14 digits)
+    if let Some((prefix, suffix)) = raw.rsplit_once('-') {
+        if (suffix.len() == 10 || suffix.len() == 14) && suffix.chars().all(|c| c.is_ascii_digit()) {
+            if !prefix.is_empty() {
+                return prefix.to_string();
+            }
+        }
+    }
+    if raw.ends_with("-ip") {
+        raw.to_string()
+    } else {
+        format!("{}-ip", raw)
+    }
+}
+
+fn generate_pip_name(base_prefix: &str) -> String {
+    let ts = Local::now().format("%m%d%H%M%S").to_string();
+    let max_prefix = 64usize;
+    let clean_prefix: String = base_prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+        .take(max_prefix)
+        .collect();
+    let prefix = if clean_prefix.is_empty() {
+        "azurevm-ip".to_string()
+    } else {
+        clean_prefix
+    };
+    format!("{}-{}", prefix.trim_end_matches('-'), ts)
+}
+
+fn create_public_ip(
+    rg: &str,
+    new_name: &str,
+    location: &str,
+    sku_name: &str,
+    sku_tier: &str,
+    zones: &[String],
+    direct_proxy: &str,
+) -> Result<String, String> {
+    let effective_sku = if sku_name.eq_ignore_ascii_case("Basic") {
+        // Basic SKU was retired; always create Standard Static for new allocations
+        "Standard"
+    } else if sku_name.is_empty() {
+        "Standard"
+    } else {
+        sku_name
+    };
+    let effective_tier = if sku_tier.is_empty() { "Regional" } else { sku_tier };
+
+    let mut owned_args: Vec<String> = vec![
+        "network".into(),
+        "public-ip".into(),
+        "create".into(),
+        "-g".into(),
+        rg.into(),
+        "-n".into(),
+        new_name.into(),
+        "--location".into(),
+        location.into(),
+        "--sku".into(),
+        effective_sku.into(),
+        "--tier".into(),
+        effective_tier.into(),
+        "--allocation-method".into(),
+        "Static".into(),
+        "--version".into(),
+        "IPv4".into(),
+        "--tags".into(),
+        "managed-by=azureip-guard".into(),
+        "-o".into(),
+        "json".into(),
+    ];
+
+    if !zones.is_empty() {
+        owned_args.push("--zone".into());
+        for z in zones {
+            if !z.trim().is_empty() {
+                owned_args.push(z.trim().to_string());
+            }
+        }
+    }
+
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let out = run_az(&arg_refs, direct_proxy)?;
+    let val: Value = serde_json::from_str(&out).map_err(|e| format!("解析新建公网 IP 返回失败: {}", e))?;
+    let ip = val["publicIp"]["ipAddress"]
+        .as_str()
+        .or_else(|| val["ipAddress"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if ip.is_empty() {
+        return Err("公网 IP 创建成功但未返回 IPv4 地址".into());
+    }
+    Ok(ip)
+}
+
+/// Swap Azure VM Public IP. Default `delete_first` (student subscription friendly: disassociate -> delete old -> create new -> bind).
+pub fn swap_public_ip<F>(
+    cfg: &AppConfig,
+    force_even_if_stopped: bool,
+    mut log_step: F,
+) -> Result<SwapOutcome, String>
+where
+    F: FnMut(&str, &str),
+{
+    let target = &cfg.azure_target;
+    if !target.is_configured() {
+        return Err("尚未选择 Azure 目标虚拟机，请先在「服务器目标」页选择 VM".into());
+    }
+    let proxy = cfg.azure_direct_proxy.trim();
+
+    if !target.subscription_id.trim().is_empty() {
+        let _ = run_az(&["account", "set", "--subscription", target.subscription_id.trim()], proxy);
+    }
+
+    log_step("INFO", &format!("正在检查目标 VM ({}/{}) 网络状态...", target.resource_group, target.vm_name));
+    let net = inspect_vm_network(&target.resource_group, &target.vm_name, target, proxy)?;
+
+    if !force_even_if_stopped
+        && !net.power_state.is_empty()
+        && !net.power_state.to_ascii_lowercase().contains("running")
+    {
+        return Err(format!(
+            "目标 VM 当前状态为「{}」，并非运行中，已取消换 IP",
+            net.power_state
+        ));
+    }
+
+    let old_ip = net.current_ip.clone();
+    let old_pip_name = net.pip_name.clone();
+    let base_prefix = if !target.pip_prefix.trim().is_empty() {
+        target.pip_prefix.trim().to_string()
+    } else {
+        derive_pip_base_prefix(&old_pip_name, &net.vm_name)
+    };
+
+    let mut updated_target = target.clone();
+    updated_target.nic_name = net.nic_name.clone();
+    updated_target.ip_config_name = net.ip_config_name.clone();
+    updated_target.location = net.location.clone();
+    updated_target.sku_name = net.sku_name.clone();
+    updated_target.sku_tier = net.sku_tier.clone();
+    updated_target.zones = net.zones.clone();
+    updated_target.pip_prefix = base_prefix.clone();
+
+    let mut new_pip_name;
+    let mut new_ip;
+    let mut old_pip_deleted = false;
+
+    if cfg.swap_strategy == "create_first" {
+        // Create new PIP -> Attach -> Delete old PIP
+        new_pip_name = generate_pip_name(&base_prefix);
+        log_step("INFO", &format!("先建后删：正在申请新公网 IP ({})...", new_pip_name));
+        new_ip = create_public_ip(
+            &net.resource_group,
+            &new_pip_name,
+            &net.location,
+            &net.sku_name,
+            &net.sku_tier,
+            &net.zones,
+            proxy,
+        )?;
+        log_step("INFO", &format!("已申请到新公网 IP: {} ({})，正在绑定至网卡 {}...", new_ip, new_pip_name, net.nic_name));
+
+        run_az(
+            &[
+                "network",
+                "nic",
+                "ip-config",
+                "update",
+                "-g",
+                &net.resource_group,
+                "--nic-name",
+                &net.nic_name,
+                "-n",
+                &net.ip_config_name,
+                "--public-ip-address",
+                &new_pip_name,
+                "-o",
+                "none",
+            ],
+            proxy,
+        )?;
+
+        if !old_pip_name.is_empty() {
+            log_step("INFO", &format!("正在立刻释放并删除旧公网 IP ({} / {})...", old_pip_name, old_ip));
+            match delete_pip(&net.resource_group, &old_pip_name, proxy) {
+                Ok(_) => {
+                    old_pip_deleted = true;
+                    log_step("INFO", &format!("旧公网 IP ({}) 已彻底删除", old_pip_name));
+                }
+                Err(e) => {
+                    log_step("WARN", &format!("删除旧公网 IP 失败（请稍后在「服务器目标」清理）: {}", e));
+                }
+            }
+        } else {
+            old_pip_deleted = true;
+        }
+    } else {
+        // Default: delete_first (Student subscription friendly)
+        if !old_pip_name.is_empty() {
+            log_step(
+                "INFO",
+                &format!(
+                    "先删后建：正在从网卡 {} 解绑旧公网 IP ({} / {})...",
+                    net.nic_name, old_pip_name, old_ip
+                ),
+            );
+            run_az(
+                &[
+                    "network",
+                    "nic",
+                    "ip-config",
+                    "update",
+                    "-g",
+                    &net.resource_group,
+                    "--nic-name",
+                    &net.nic_name,
+                    "-n",
+                    &net.ip_config_name,
+                    "--remove",
+                    "publicIPAddress",
+                    "-o",
+                    "none",
+                ],
+                proxy,
+            )?;
+
+            log_step("INFO", &format!("正在立刻删除并释放旧公网 IP ({})...", old_pip_name));
+            delete_pip(&net.resource_group, &old_pip_name, proxy)?;
+            old_pip_deleted = true;
+            log_step("INFO", &format!("旧公网 IP ({}) 已释放，等待 3 秒后申请新 IP...", old_pip_name));
+            thread::sleep(Duration::from_secs(3));
+        } else {
+            old_pip_deleted = true;
+            log_step("WARN", "检测到网卡当前未绑定公网 IP，直接创建并绑定新 IP...");
+        }
+
+        new_pip_name = generate_pip_name(&base_prefix);
+        log_step("INFO", &format!("正在创建新公网 IP ({} @ {})...", new_pip_name, net.location));
+        new_ip = create_public_ip(
+            &net.resource_group,
+            &new_pip_name,
+            &net.location,
+            &net.sku_name,
+            &net.sku_tier,
+            &net.zones,
+            proxy,
+        )?;
+
+        // Rare case after delete-first: Azure recycled the exact same IP from the pool
+        if cfg.retry_if_same_ip && !old_ip.is_empty() && new_ip == old_ip {
+            log_step(
+                "WARN",
+                &format!("新分配的 IP ({}) 与旧 IP 相同，立刻释放并重试一次...", new_ip),
+            );
+            let _ = delete_pip(&net.resource_group, &new_pip_name, proxy);
+            thread::sleep(Duration::from_secs(5));
+            new_pip_name = generate_pip_name(&base_prefix);
+            new_ip = create_public_ip(
+                &net.resource_group,
+                &new_pip_name,
+                &net.location,
+                &net.sku_name,
+                &net.sku_tier,
+                &net.zones,
+                proxy,
+            )?;
+        }
+
+        log_step(
+            "INFO",
+            &format!("新公网 IP 创建成功: {} ({})，正在绑定到网卡 {}...", new_ip, new_pip_name, net.nic_name),
+        );
+        run_az(
+            &[
+                "network",
+                "nic",
+                "ip-config",
+                "update",
+                "-g",
+                &net.resource_group,
+                "--nic-name",
+                &net.nic_name,
+                "-n",
+                &net.ip_config_name,
+                "--public-ip-address",
+                &new_pip_name,
+                "-o",
+                "none",
+            ],
+            proxy,
+        )?;
+    }
+
+    updated_target.pip_name = new_pip_name.clone();
+    updated_target.last_known_ip = new_ip.clone();
+
+    let msg = if old_ip.is_empty() {
+        format!("已创建并绑定新 IP: {}", new_ip)
+    } else {
+        format!("IP 已更换: {} -> {}（旧 IP 已释放）", old_ip, new_ip)
+    };
+
+    Ok(SwapOutcome {
+        old_ip,
+        new_ip,
+        old_pip_name,
+        new_pip_name,
+        old_pip_deleted,
+        updated_target,
+        message: msg,
+    })
+}
+
+// ========================== Billing & Traffic Metrics ==========================
+
+fn compute_cycle_start_utc(billing_day: u32) -> (String, String) {
+    let now_local = Local::now();
+    let day = billing_day.clamp(1, 28);
+    let (year, month) = if now_local.day() >= day {
+        (now_local.year(), now_local.month())
+    } else if now_local.month() == 1 {
+        (now_local.year() - 1, 12)
+    } else {
+        (now_local.year(), now_local.month() - 1)
+    };
+    let start_date = NaiveDate::from_ymd_opt(year, month, day)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(now_local.year(), now_local.month(), 1).unwrap());
+    let iso_start = format!("{}T00:00:00Z", start_date.format("%Y-%m-%d"));
+    let ymd = start_date.format("%Y-%m-%d").to_string();
+    (iso_start, ymd)
+}
+
+fn fetch_vm_outbound_gb(
+    sub_id: &str,
+    rg: &str,
+    vm_name: &str,
+    start_iso: &str,
+    direct_proxy: &str,
+) -> Result<f64, String> {
+    let resource_id = format!(
+        "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}",
+        sub_id, rg, vm_name
+    );
+    let end_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    for metric in ["Network Out Total", "Network Out"] {
+        let out = run_az(
+            &[
+                "monitor",
+                "metrics",
+                "list",
+                "--resource",
+                &resource_id,
+                "--metric",
+                metric,
+                "--start-time",
+                start_iso,
+                "--end-time",
+                &end_iso,
+                "--interval",
+                "P1D",
+                "--aggregation",
+                "Total",
+                "-o",
+                "json",
+            ],
+            direct_proxy,
+        );
+        if let Ok(json_str) = out {
+            if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
+                let mut total_bytes: f64 = 0.0;
+                let mut saw_series = false;
+                if let Some(values) = val["value"].as_array() {
+                    for item in values {
+                        if let Some(series) = item["timeseries"].as_array() {
+                            for ts in series {
+                                if let Some(data) = ts["data"].as_array() {
+                                    saw_series = true;
+                                    for pt in data {
+                                        if let Some(t) = pt["total"].as_f64() {
+                                            total_bytes += t;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if saw_series {
+                    // Azure bandwidth pricing measures 1 GB = 1024^3 bytes (GiB)
+                    return Ok((total_bytes / 1_073_741_824.0 * 100.0).round() / 100.0);
+                }
+            }
+        }
+    }
+    Err("未读取到 VM 出站流量指标".into())
+}
+
+/// Try Azure Cost Management Query API (MonthToDate grouped by MeterCategory)
+/// Returns `(total_cost, public_ip_cost_if_any, currency)`.
+fn fetch_month_cost_via_cost_mgmt(
+    sub_id: &str,
+    direct_proxy: &str,
+) -> Result<(f64, Option<f64>, String), String> {
+    let url = format!(
+        "https://management.azure.com/subscriptions/{}/providers/Microsoft.CostManagement/query?api-version=2023-11-01",
+        sub_id
+    );
+    let body = serde_json::json!({
+        "type": "ActualCost",
+        "timeframe": "MonthToDate",
+        "dataset": {
+            "granularity": "None",
+            "aggregation": {
+                "totalCost": {
+                    "name": "Cost",
+                    "function": "Sum"
+                }
+            },
+            "grouping": [
+                {
+                    "type": "Dimension",
+                    "name": "MeterCategory"
+                }
+            ]
+        }
+    })
+    .to_string();
+
+    let tmp_body = std::env::temp_dir().join("azureip-cost-query.json");
+    fs::write(&tmp_body, &body).map_err(|e| format!("写入查询临时文件失败: {}", e))?;
+    let body_arg = format!("@{}", tmp_body.to_string_lossy());
+    let res = run_az(
+        &[
+            "rest",
+            "--method",
+            "post",
+            "--url",
+            &url,
+            "--headers",
+            "Content-Type=application/json",
+            "--body",
+            &body_arg,
+            "-o",
+            "json",
+        ],
+        direct_proxy,
+    );
+    let _ = fs::remove_file(&tmp_body);
+
+    let out = res?;
+    let val: Value = serde_json::from_str(&out).map_err(|e| format!("解析 CostManagement 返回失败: {}", e))?;
+
+    let cols = val["properties"]["columns"]
+        .as_array()
+        .ok_or_else(|| "CostManagement 响应缺少 columns".to_string())?;
+    let rows = val["properties"]["rows"]
+        .as_array()
+        .ok_or_else(|| "CostManagement 响应缺少 rows".to_string())?;
+
+    let mut cost_idx = 0usize;
+    let mut cat_idx = 1usize;
+    let mut cur_idx = 2usize;
+    for (i, c) in cols.iter().enumerate() {
+        let name = c["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        if name.contains("cost") {
+            cost_idx = i;
+        } else if name.contains("category") || name.contains("meter") {
+            cat_idx = i;
+        } else if name.contains("currency") {
+            cur_idx = i;
+        }
+    }
+
+    let mut total_cost = 0.0f64;
+    let mut ip_cost = 0.0f64;
+    let mut has_ip_row = false;
+    let mut currency = String::new();
+
+    for row in rows {
+        if let Some(arr) = row.as_array() {
+            let cost = arr.get(cost_idx).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cat = arr
+                .get(cat_idx)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if currency.is_empty() {
+                if let Some(c) = arr.get(cur_idx).and_then(|v| v.as_str()) {
+                    currency = c.to_string();
+                }
+            }
+            total_cost += cost;
+            if cat.contains("ip address") || cat.contains("virtual network") || cat.contains("public ip") {
+                ip_cost += cost;
+                has_ip_row = true;
+            }
+        }
+    }
+
+    Ok((total_cost, if has_ip_row { Some(ip_cost) } else { None }, currency))
+}
+
+/// Fallback: try legacy Consumption usageDetails API for current cycle.
+fn fetch_month_cost_via_usage_details(
+    sub_id: &str,
+    start_ymd: &str,
+    direct_proxy: &str,
+) -> Result<(f64, String), String> {
+    let url = format!(
+        "https://management.azure.com/subscriptions/{}/providers/Microsoft.Consumption/usageDetails?api-version=2021-10-01&$filter=properties/usageStart%20ge%20'{}'",
+        sub_id, start_ymd
+    );
+    let out = run_az(&["rest", "--method", "get", "--url", &url, "-o", "json"], direct_proxy)?;
+    let val: Value = serde_json::from_str(&out).map_err(|e| format!("解析 usageDetails 失败: {}", e))?;
+    let items = val["value"]
+        .as_array()
+        .ok_or_else(|| "usageDetails 无数据".to_string())?;
+
+    let mut total = 0.0f64;
+    let mut currency = String::new();
+    for item in items {
+        let p = &item["properties"];
+        let c = p["costInBillingCurrency"]
+            .as_f64()
+            .or_else(|| p["cost"].as_f64())
+            .or_else(|| p["pretaxCost"].as_f64())
+            .unwrap_or(0.0);
+        total += c;
+        if currency.is_empty() {
+            if let Some(cur) = p["billingCurrencyCode"]
+                .as_str()
+                .or_else(|| p["currency"].as_str())
+            {
+                currency = cur.to_string();
+            }
+        }
+    }
+    Ok((total, currency))
+}
+
+fn parse_billing_scope_from_id(id: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = id.split('/').collect();
+    let mut ba = String::new();
+    let mut bp = String::new();
+    for w in parts.windows(2) {
+        if w[0].eq_ignore_ascii_case("billingAccounts") {
+            ba = w[1].to_string();
+        } else if w[0].eq_ignore_ascii_case("billingProfiles") {
+            bp = w[1].to_string();
+        }
+    }
+    if !ba.is_empty() && !bp.is_empty() {
+        Some((ba, bp))
+    } else {
+        None
+    }
+}
+
+struct CreditProbeOutcome {
+    balance_value: Option<f64>,
+    balance_currency: String,
+    exchange_rate: f64, // USD -> billingCurrency official exchange rate
+    expiry_date: Option<String>,
+}
+
+/// Probe Azure MCA Credit BalanceSummary, Lots, and Education Grants for native remaining balance,
+/// Microsoft's official FX rate, and expiration date. Never returns `offerCap` as remaining balance.
+fn probe_student_balance_and_expiry(direct_proxy: &str) -> CreditProbeOutcome {
+    let mut scopes: Vec<(String, String)> = Vec::new();
+    let mut expiry: Option<String> = None;
+
+    // 1. Check Microsoft.Education/grants for expirationDate + exact billingAccount/billingProfile IDs
+    let edu_url = "https://management.azure.com/providers/Microsoft.Education/grants?includeAllocatedBudget=true&api-version=2021-12-01-preview";
+    if let Ok(out) = run_az(&["rest", "--method", "get", "--url", edu_url, "-o", "json"], direct_proxy) {
+        if let Ok(val) = serde_json::from_str::<Value>(&out) {
+            if let Some(arr) = val["value"].as_array() {
+                for item in arr {
+                    if expiry.is_none() {
+                        expiry = item["properties"]["expirationDate"]
+                            .as_str()
+                            .map(|s| s.chars().take(10).collect::<String>());
+                    }
+                    if let Some(id) = item["id"].as_str() {
+                        if let Some(scope) = parse_billing_scope_from_id(id) {
+                            if !scopes.contains(&scope) {
+                                scopes.push(scope);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback scope discovery via Microsoft.Billing/billingAccounts -> billingProfiles
+    if scopes.is_empty() {
+        let ba_url = "https://management.azure.com/providers/Microsoft.Billing/billingAccounts?api-version=2024-04-01";
+        if let Ok(out) = run_az(&["rest", "--method", "get", "--url", ba_url, "-o", "json"], direct_proxy) {
+            if let Ok(val) = serde_json::from_str::<Value>(&out) {
+                if let Some(accounts) = val["value"].as_array() {
+                    for acc in accounts {
+                        let ba_name = acc["name"].as_str().unwrap_or("");
+                        if ba_name.is_empty() {
+                            continue;
+                        }
+                        let bp_url = format!(
+                            "https://management.azure.com/providers/Microsoft.Billing/billingAccounts/{}/billingProfiles?api-version=2024-04-01",
+                            ba_name
+                        );
+                        if let Ok(bp_out) = run_az(&["rest", "--method", "get", "--url", &bp_url, "-o", "json"], direct_proxy) {
+                            if let Ok(bp_val) = serde_json::from_str::<Value>(&bp_out) {
+                                if let Some(profiles) = bp_val["value"].as_array() {
+                                    for prof in profiles {
+                                        let bp_name = prof["name"].as_str().unwrap_or("");
+                                        if !bp_name.is_empty() {
+                                            let pair = (ba_name.to_string(), bp_name.to_string());
+                                            if !scopes.contains(&pair) {
+                                                scopes.push(pair);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Query native remaining balance & official FX rate from Microsoft.Consumption/credits/balanceSummary
+    let mut balance_value: Option<f64> = None;
+    let mut balance_currency = String::new();
+    let mut exchange_rate = 0.0f64;
+
+    for (ba_name, bp_name) in &scopes {
+        let bal_url = format!(
+            "https://management.azure.com/providers/Microsoft.Billing/billingAccounts/{}/billingProfiles/{}/providers/Microsoft.Consumption/credits/balanceSummary?api-version=2024-08-01",
+            ba_name, bp_name
+        );
+        if let Ok(bout) = run_az(&["rest", "--method", "get", "--url", &bal_url, "-o", "json"], direct_proxy) {
+            if let Ok(bv) = serde_json::from_str::<Value>(&bout) {
+                let bs = &bv["properties"]["balanceSummary"];
+                // Use native billingCurrency value directly when returned by Azure (e.g. CNY / EUR / USD)
+                let est_billing = &bs["estimatedBalanceInBillingCurrency"];
+                if let Some(val) = est_billing["value"].as_f64() {
+                    balance_value = Some(val);
+                    balance_currency = est_billing["currency"]
+                        .as_str()
+                        .or_else(|| bv["properties"]["billingCurrency"].as_str())
+                        .unwrap_or("USD")
+                        .to_string();
+                    exchange_rate = est_billing["exchangeRate"].as_f64().unwrap_or(1.0);
+                } else if let Some(est) = bs["estimatedBalance"]["value"].as_f64() {
+                    balance_value = Some(est);
+                    balance_currency = bs["estimatedBalance"]["currency"]
+                        .as_str()
+                        .unwrap_or("USD")
+                        .to_string();
+                    exchange_rate = 1.0;
+                } else if let Some(cur_bal) = bs["currentBalance"]["value"].as_f64() {
+                    balance_value = Some(cur_bal);
+                    balance_currency = bs["currentBalance"]["currency"]
+                        .as_str()
+                        .unwrap_or("USD")
+                        .to_string();
+                    exchange_rate = 1.0;
+                }
+                if balance_value.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. If expirationDate is still missing, query Microsoft.Consumption/lots
+    if expiry.is_none() {
+        for (ba_name, bp_name) in &scopes {
+            let lots_url = format!(
+                "https://management.azure.com/providers/Microsoft.Billing/billingAccounts/{}/billingProfiles/{}/providers/Microsoft.Consumption/lots?api-version=2024-08-01",
+                ba_name, bp_name
+            );
+            if let Ok(lout) = run_az(&["rest", "--method", "get", "--url", &lots_url, "-o", "json"], direct_proxy) {
+                if let Ok(lv) = serde_json::from_str::<Value>(&lout) {
+                    if let Some(arr) = lv["value"].as_array() {
+                        if let Some(first) = arr.first() {
+                            expiry = first["properties"]["expirationDate"]
+                                .as_str()
+                                .map(|s| s.chars().take(10).collect::<String>());
+                            if expiry.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CreditProbeOutcome {
+        balance_value,
+        balance_currency,
+        exchange_rate,
+        expiry_date: expiry,
+    }
+}
+
+pub fn fetch_billing_and_traffic(cfg: &AppConfig, logged_in: bool, sub_id_fallback: &str) -> BillingSnapshot {
+    let bcfg = &cfg.billing;
+    let now_epoch = Utc::now().timestamp();
+
+    let mut snap = BillingSnapshot {
+        traffic_used_gb: None,
+        traffic_free_gb: if bcfg.free_traffic_gb > 0.0 {
+            bcfg.free_traffic_gb
+        } else {
+            100.0
+        },
+        traffic_source: "none".into(),
+        month_cost: None,
+        fixed_cost: bcfg.fixed_monthly_cost_usd.max(0.0),
+        fixed_cost_source: "usd".into(),
+        cost_source: "none".into(),
+        balance: bcfg.manual_balance,
+        balance_source: if bcfg.manual_balance.is_some() {
+            "calibrated".into()
+        } else {
+            "none".into()
+        },
+        expiry_date: bcfg.expiry_date.trim().to_string(),
+        expiry_source: if bcfg.expiry_date.trim().is_empty() {
+            "none".into()
+        } else {
+            "config".into()
+        },
+        currency_symbol: "$".into(),
+        raw_currency: "USD".into(),
+        exchange_rate: 1.0,
+        updated_at: Local::now().format("%H:%M:%S").to_string(),
+        updated_epoch: now_epoch,
+        status_note: String::new(),
+    };
+
+    if !logged_in {
+        snap.status_note = "Azure 未授权，仅显示本地配置值".into();
+        return snap;
+    }
+
+    let sub_id = if !cfg.azure_target.subscription_id.trim().is_empty() {
+        cfg.azure_target.subscription_id.trim()
+    } else {
+        sub_id_fallback.trim()
+    };
+    if sub_id.is_empty() {
+        snap.status_note = "缺少订阅 ID".into();
+        return snap;
+    }
+
+    let proxy = cfg.azure_direct_proxy.trim();
+    let (start_iso, start_ymd) = compute_cycle_start_utc(bcfg.traffic_billing_day);
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1. Real-time VM outbound traffic via Azure Monitor Metrics
+    if cfg.azure_target.is_configured() {
+        match fetch_vm_outbound_gb(
+            sub_id,
+            &cfg.azure_target.resource_group,
+            &cfg.azure_target.vm_name,
+            &start_iso,
+            proxy,
+        ) {
+            Ok(gb) => {
+                snap.traffic_used_gb = Some(gb);
+                snap.traffic_source = "monitor".into();
+            }
+            Err(e) => notes.push(format!("流量: {}", e)),
+        }
+    } else {
+        notes.push("未绑定 VM（无法拉取流量）".into());
+    }
+
+    // 2. Balance, Official FX Rate & Expiry (query BEFORE fixed-cost conversion so we have official FX rate)
+    let credit = probe_student_balance_and_expiry(proxy);
+    if let Some(bal_val) = credit.balance_value {
+        snap.balance = Some((bal_val * 100.0).round() / 100.0);
+        snap.balance_source = "azure_api".into();
+        if !credit.balance_currency.is_empty() {
+            snap.raw_currency = credit.balance_currency.clone();
+            snap.currency_symbol = currency_code_to_symbol(&snap.raw_currency);
+        }
+        if credit.exchange_rate > 0.0 {
+            snap.exchange_rate = credit.exchange_rate;
+        }
+    } else if bcfg.manual_balance.is_none() {
+        notes.push("余额 API 未返回，可在下方手动校准".into());
+    }
+
+    if let Some(exp) = credit.expiry_date {
+        if !exp.is_empty() {
+            snap.expiry_date = exp;
+            snap.expiry_source = "azure_api".into();
+        }
+    }
+
+    // 3. Month-to-date cost in native currency returned by Azure (no manual conversion)
+    match fetch_month_cost_via_cost_mgmt(sub_id, proxy) {
+        Ok((total, _ip_part, cur)) => {
+            if !cur.is_empty() {
+                snap.raw_currency = cur;
+                snap.currency_symbol = currency_code_to_symbol(&snap.raw_currency);
+            }
+            snap.month_cost = Some((total * 100.0).round() / 100.0);
+            snap.cost_source = "cost_api".into();
+        }
+        Err(_) => match fetch_month_cost_via_usage_details(sub_id, &start_ymd, proxy) {
+            Ok((total, cur)) => {
+                if !cur.is_empty() {
+                    snap.raw_currency = cur;
+                    snap.currency_symbol = currency_code_to_symbol(&snap.raw_currency);
+                }
+                snap.month_cost = Some((total * 100.0).round() / 100.0);
+                snap.cost_source = "usage_api".into();
+            }
+            Err(_) => {
+                notes.push("本月账单 API 暂不可用，已按固定费+超额流量估算".into());
+            }
+        },
+    }
+
+    // 4. Convert local USD fixed monthly cost (e.g. $3.65 static IP) into the account's native billing currency
+    let effective_fx = if snap.raw_currency.eq_ignore_ascii_case("USD") {
+        1.0
+    } else if snap.exchange_rate > 0.0 && snap.exchange_rate != 1.0 {
+        snap.exchange_rate
+    } else if snap.raw_currency.eq_ignore_ascii_case("CNY") {
+        7.0
+    } else {
+        1.0
+    };
+    snap.exchange_rate = effective_fx;
+    snap.fixed_cost = (bcfg.fixed_monthly_cost_usd.max(0.0) * effective_fx * 100.0).round() / 100.0;
+    snap.fixed_cost_source = if snap.raw_currency.eq_ignore_ascii_case("USD") {
+        "usd".into()
+    } else {
+        "fx_converted".into()
+    };
+
+    // Fallback estimated month cost if Cost/Usage API failed
+    if snap.month_cost.is_none() {
+        if let Some(used_gb) = snap.traffic_used_gb {
+            let excess_gb = (used_gb - snap.traffic_free_gb).max(0.0);
+            let excess_cost = excess_gb * 0.12 * effective_fx;
+            snap.month_cost = Some(((snap.fixed_cost + excess_cost) * 100.0).round() / 100.0);
+            snap.cost_source = "estimated".into();
+        }
+    }
+
+    snap.status_note = if notes.is_empty() {
+        format!("已同步 ({})", snap.updated_at)
+    } else {
+        notes.join("；")
+    };
+    snap
+}

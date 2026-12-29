@@ -1,0 +1,2037 @@
+import "./style.css";
+import appIcon from "./assets/icon.png";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+
+interface AzureTargetConfig {
+  subscription_id: string;
+  subscription_name: string;
+  resource_group: string;
+  vm_name: string;
+  nic_name: string;
+  ip_config_name: string;
+  pip_name: string;
+  pip_prefix: string;
+  location: string;
+  sku_name: string;
+  sku_tier: string;
+  zones: string[];
+  last_known_ip: string;
+}
+
+interface ClashSyncConfig {
+  enabled: boolean;
+  verge_dir: string;
+  node_name: string;
+  sync_extra_profiles: boolean;
+  reload_via_pipe: boolean;
+  close_stale_connections: boolean;
+  http_controller_url: string;
+  http_controller_secret: string;
+}
+
+interface BillingConfig {
+  free_traffic_gb: number;
+  fixed_monthly_cost_usd: number;
+  refresh_interval_hours: number;
+  manual_balance: number | null;
+  expiry_date: string;
+  traffic_billing_day: number;
+}
+
+interface BillingSnapshot {
+  traffic_used_gb: number | null;
+  traffic_free_gb: number;
+  traffic_source: string;
+  month_cost: number | null;
+  fixed_cost: number;
+  fixed_cost_source: string;
+  cost_source: string;
+  balance: number | null;
+  balance_source: string;
+  expiry_date: string;
+  expiry_source: string;
+  currency_symbol: string;
+  raw_currency: string;
+  exchange_rate: number;
+  updated_at: string;
+  updated_epoch: number;
+  status_note: string;
+}
+
+interface AppConfig {
+  azure_direct_proxy: string;
+  azure_tenant: string;
+  probe_mode: string;
+  probe_url: string;
+  probe_proxy_url: string;
+  probe_timeout_ms: number;
+  baseline_check_enabled: boolean;
+  baseline_url: string;
+  swap_strategy: string;
+  retry_if_same_ip: boolean;
+  watchdog_interval_min: number;
+  retry_count: number;
+  retry_delay_sec: number;
+  cooldown_min: number;
+  max_swaps_per_day: number;
+  azure_target: AzureTargetConfig;
+  clash: ClashSyncConfig;
+  billing: BillingConfig;
+}
+
+interface AzureCliInfo {
+  installed: boolean;
+  az_path: string;
+  python_exe: string;
+  version: string;
+}
+
+interface AzureAccountInfo {
+  logged_in: boolean;
+  user_name: string;
+  user_type: string;
+  subscription_id: string;
+  subscription_name: string;
+  tenant_id: string;
+  state: string;
+  error: string;
+}
+
+interface AzureSubscriptionItem {
+  id: string;
+  name: string;
+  state: string;
+  is_default: boolean;
+}
+
+interface AzureVmItem {
+  name: string;
+  resource_group: string;
+  location: string;
+  power_state: string;
+  public_ips: string;
+  vm_size: string;
+}
+
+interface OrphanPipItem {
+  name: string;
+  resource_group: string;
+  ip_address: string;
+  sku: string;
+  location: string;
+}
+
+interface ClashProfileItem {
+  uid: string;
+  name: string;
+  file: string;
+  is_current: boolean;
+  has_target_node: boolean;
+  node_ip: string;
+}
+
+interface ClashStatusInfo {
+  verge_dir: string;
+  verge_found: boolean;
+  mihomo_running: boolean;
+  pipe_name: string;
+  mihomo_version: string;
+  active_profile_name: string;
+  active_profile_file: string;
+  node_name: string;
+  node_current_ip: string;
+  available_nodes: string[];
+  local_profiles: ClashProfileItem[];
+  detected_direct_port: number | null;
+}
+
+interface ProbeResult {
+  ok: boolean;
+  mode: string;
+  target: string;
+  latency_ms: number | null;
+  status_code: number | null;
+  baseline_ok: boolean | null;
+  message: string;
+  checked_at: string;
+}
+
+interface ClashSyncResult {
+  ok: boolean;
+  updated_files: string[];
+  reloaded: boolean;
+  closed_connections: boolean;
+  message: string;
+}
+
+interface WatchdogStatus {
+  interval_min: number;
+  state: string;
+  next_check_sec: number;
+  last_check_time: string;
+  last_check_result: string;
+  swaps_today: number;
+  max_swaps_per_day: number;
+  total_swaps: number;
+  consecutive_swap_failures: number;
+}
+
+interface SwapHistoryItem {
+  timestamp: string;
+  trigger: string;
+  old_ip: string;
+  new_ip: string;
+  old_pip_name: string;
+  new_pip_name: string;
+  old_pip_deleted: boolean;
+  clash_synced: boolean;
+  verify_latency_ms: number | null;
+  success: boolean;
+  message: string;
+}
+
+interface DeviceCodeNotice {
+  url: string;
+  code: string;
+  raw_message: string;
+}
+
+interface DashboardSnapshot {
+  app_version: string;
+  config: AppConfig;
+  az_cli: AzureCliInfo;
+  az_account: AzureAccountInfo;
+  clash: ClashStatusInfo;
+  billing: BillingSnapshot;
+  last_probe: ProbeResult | null;
+  last_sync: ClashSyncResult | null;
+  watchdog: WatchdogStatus;
+  autostart: boolean;
+  swapping: boolean;
+  installing_az: boolean;
+  refreshing_billing: boolean;
+  install_progress: string;
+  last_swap_time: string;
+  history_count: number;
+}
+
+type SettingsTab = "az" | "target" | "billing" | "watchdog" | "clash" | "history";
+
+const ui = {
+  view: "home" as "home" | "settings",
+  tab: "az" as SettingsTab,
+  snap: null as DashboardSnapshot | null,
+  draft: null as AppConfig | null,
+  busy: false,
+  probing: false,
+  syncingClash: false,
+  loadingVms: false,
+  loadingSubs: false,
+  loadingOrphans: false,
+  loggingIn: false,
+  testingDirect: false,
+  directTestOk: null as boolean | null,
+  directTestMsg: "",
+  refreshingAll: false,
+  subscriptions: [] as AzureSubscriptionItem[],
+  vms: [] as AzureVmItem[],
+  orphans: [] as OrphanPipItem[],
+  history: [] as SwapHistoryItem[],
+  logs: [] as string[],
+  showLogs: false,
+  showSwapConfirm: false,
+  deviceCode: null as DeviceCodeNotice | null,
+  notice: "",
+  noticeTimer: 0 as number,
+  countdownSec: 0,
+};
+
+function esc(s: string): string {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function showNotice(msg: string) {
+  ui.notice = msg;
+  const el = document.getElementById("notice-el");
+  if (el) {
+    el.textContent = msg;
+    el.classList.add("show");
+  }
+  const toast = document.getElementById("global-toast");
+  if (toast) {
+    toast.textContent = msg;
+    toast.classList.add("show");
+  }
+  window.clearTimeout(ui.noticeTimer);
+  ui.noticeTimer = window.setTimeout(() => {
+    ui.notice = "";
+    const cur = document.getElementById("notice-el");
+    if (cur) cur.classList.remove("show");
+    const curToast = document.getElementById("global-toast");
+    if (curToast) curToast.classList.remove("show");
+  }, 8000);
+}
+
+function fmtSec(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+async function copyText(text: string, label: string) {
+  if (!text) {
+    showNotice(`${label}为空`);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    showNotice(`已复制${label}`);
+  } catch {
+    showNotice("复制失败");
+  }
+}
+
+async function refreshDashboard(refreshAzure = false, syncDraft = false) {
+  try {
+    const snap = await invoke<DashboardSnapshot>("get_dashboard", {
+      refreshAzure,
+    });
+    ui.snap = snap;
+    ui.countdownSec = snap.watchdog.next_check_sec;
+    if (syncDraft || !ui.draft) {
+      ui.draft = JSON.parse(JSON.stringify(snap.config));
+    }
+    render();
+  } catch (e) {
+    showNotice(`读取状态失败: ${String(e)}`);
+  }
+}
+
+async function refreshHistory() {
+  try {
+    ui.history = await invoke<SwapHistoryItem[]>("get_history");
+  } catch {
+    ui.history = [];
+  }
+}
+
+function syncDraftFromDom() {
+  if (!ui.draft) return;
+  const val = (id: string) => (document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null)?.value;
+  const num = (id: string, fallback: number) => {
+    const raw = val(id);
+    if (raw === undefined) return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const chk = (id: string, fallback: boolean) => {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    return el ? el.checked : fallback;
+  };
+
+  if (ui.tab === "az") {
+    const p = val("inp-direct-proxy");
+    if (p !== undefined) ui.draft.azure_direct_proxy = p.trim();
+    const t = val("inp-az-tenant");
+    if (t !== undefined) ui.draft.azure_tenant = t.trim();
+  } else if (ui.tab === "target") {
+    ui.draft.retry_if_same_ip = chk("chk-retry-same-ip", ui.draft.retry_if_same_ip);
+  } else if (ui.tab === "billing") {
+    ui.draft.billing.free_traffic_gb = num("inp-free-gb", ui.draft.billing.free_traffic_gb);
+    ui.draft.billing.fixed_monthly_cost_usd = num("inp-fixed-cost-usd", ui.draft.billing.fixed_monthly_cost_usd);
+    ui.draft.billing.traffic_billing_day = num("inp-billing-day", ui.draft.billing.traffic_billing_day);
+    const balRaw = val("inp-manual-balance");
+    if (balRaw !== undefined) {
+      const trimmed = balRaw.trim();
+      if (trimmed === "") {
+        ui.draft.billing.manual_balance = null;
+      } else {
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed)) ui.draft.billing.manual_balance = parsed;
+      }
+    }
+    const exp = val("inp-expiry-date");
+    if (exp !== undefined) ui.draft.billing.expiry_date = exp.trim();
+  } else if (ui.tab === "watchdog") {
+    const pu = val("inp-probe-url");
+    if (pu !== undefined) ui.draft.probe_url = pu.trim();
+    const pp = val("inp-probe-proxy");
+    if (pp !== undefined) ui.draft.probe_proxy_url = pp.trim();
+    const bu = val("inp-baseline-url");
+    if (bu !== undefined) ui.draft.baseline_url = bu.trim();
+    ui.draft.probe_timeout_ms = num("inp-probe-timeout", ui.draft.probe_timeout_ms);
+    ui.draft.baseline_check_enabled = chk("chk-baseline", ui.draft.baseline_check_enabled);
+    ui.draft.retry_count = num("inp-retry-count", ui.draft.retry_count);
+    ui.draft.retry_delay_sec = num("inp-retry-delay", ui.draft.retry_delay_sec);
+    ui.draft.cooldown_min = num("inp-cooldown-min", ui.draft.cooldown_min);
+    ui.draft.max_swaps_per_day = num("inp-max-swaps", ui.draft.max_swaps_per_day);
+  } else if (ui.tab === "clash") {
+    ui.draft.clash.enabled = chk("chk-clash-enabled", ui.draft.clash.enabled);
+    const vd = val("inp-verge-dir");
+    if (vd !== undefined) ui.draft.clash.verge_dir = vd.trim();
+    const nn = val("inp-clash-node");
+    if (nn !== undefined) ui.draft.clash.node_name = nn.trim();
+    ui.draft.clash.sync_extra_profiles = chk("chk-sync-extra", ui.draft.clash.sync_extra_profiles);
+    ui.draft.clash.reload_via_pipe = chk("chk-reload-pipe", ui.draft.clash.reload_via_pipe);
+    ui.draft.clash.close_stale_connections = chk("chk-close-conns", ui.draft.clash.close_stale_connections);
+    const cu = val("inp-http-ctrl");
+    if (cu !== undefined) ui.draft.clash.http_controller_url = cu.trim();
+    const cs = val("inp-http-secret");
+    if (cs !== undefined) ui.draft.clash.http_controller_secret = cs.trim();
+  }
+}
+
+async function saveCurrentSettings(toastMsg = "设置已保存") {
+  syncDraftFromDom();
+  if (!ui.draft) return;
+  ui.busy = true;
+  render();
+  try {
+    const snap = await invoke<DashboardSnapshot>("save_settings", {
+      azureDirectProxy: ui.draft.azure_direct_proxy,
+      azureTenant: ui.draft.azure_tenant,
+      probeMode: ui.draft.probe_mode,
+      probeUrl: ui.draft.probe_url,
+      probeProxyUrl: ui.draft.probe_proxy_url,
+      probeTimeoutMs: ui.draft.probe_timeout_ms,
+      baselineCheckEnabled: ui.draft.baseline_check_enabled,
+      baselineUrl: ui.draft.baseline_url,
+      swapStrategy: ui.draft.swap_strategy,
+      retryIfSameIp: ui.draft.retry_if_same_ip,
+      retryCount: ui.draft.retry_count,
+      retryDelaySec: ui.draft.retry_delay_sec,
+      cooldownMin: ui.draft.cooldown_min,
+      maxSwapsPerDay: ui.draft.max_swaps_per_day,
+      clash: ui.draft.clash,
+      billing: ui.draft.billing,
+    });
+    ui.snap = snap;
+    ui.draft = JSON.parse(JSON.stringify(snap.config));
+    showNotice(toastMsg);
+  } catch (e) {
+    showNotice(`保存失败: ${String(e)}`);
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+// ========================== Actions ==========================
+
+async function doProbe() {
+  if (ui.probing) return;
+  ui.probing = true;
+  render();
+  try {
+    const res = await invoke<ProbeResult>("run_probe");
+    showNotice(res.message);
+    await refreshDashboard(false, false);
+  } catch (e) {
+    showNotice(`检测失败: ${String(e)}`);
+  } finally {
+    ui.probing = false;
+    render();
+  }
+}
+
+async function doManualSwap() {
+  ui.showSwapConfirm = false;
+  render();
+  try {
+    showNotice("正在执行先删后建更换 IP 并同步 Clash...");
+    const msg = await invoke<string>("manual_swap_ip");
+    showNotice(msg);
+    await refreshDashboard(false, true);
+    await refreshHistory();
+  } catch (e) {
+    showNotice(`更换失败: ${String(e)}`);
+    await refreshDashboard(false, false);
+  }
+}
+
+async function doSyncClash() {
+  if (ui.syncingClash) return;
+  ui.syncingClash = true;
+  render();
+  try {
+    const res = await invoke<ClashSyncResult>("manual_sync_clash", { ipOverride: null });
+    showNotice(res.message);
+    await refreshDashboard(false, false);
+  } catch (e) {
+    showNotice(`同步失败: ${String(e)}`);
+  } finally {
+    ui.syncingClash = false;
+    render();
+  }
+}
+
+async function doSetWatchdog(minutes: number) {
+  try {
+    const wd = await invoke<WatchdogStatus>("set_watchdog_interval", { minutes });
+    if (ui.snap) ui.snap.watchdog = wd;
+    if (ui.draft) ui.draft.watchdog_interval_min = minutes;
+    ui.countdownSec = wd.next_check_sec;
+    showNotice(minutes === 0 ? "已关闭自动更换守护" : `自动守护已设为每 ${minutes} 分钟检测`);
+    render();
+  } catch (e) {
+    showNotice(`设置守护失败: ${String(e)}`);
+  }
+}
+
+async function doResetCircuit() {
+  try {
+    const wd = await invoke<WatchdogStatus>("reset_watchdog_circuit");
+    if (ui.snap) ui.snap.watchdog = wd;
+    ui.countdownSec = wd.next_check_sec;
+    showNotice("已解除熔断，恢复看门狗巡检");
+    render();
+  } catch (e) {
+    showNotice(`解除失败: ${String(e)}`);
+  }
+}
+
+async function doRefreshTargetIp() {
+  if (ui.busy) return;
+  ui.busy = true;
+  render();
+  try {
+    const net = await invoke<{ current_ip: string; power_state: string }>("refresh_target_ip");
+    showNotice(`Azure 实时 IP: ${net.current_ip || "未分配"} (${net.power_state})`);
+    await refreshDashboard(false, true);
+  } catch (e) {
+    showNotice(`刷新 Azure IP 失败: ${String(e)}`);
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+async function doRefreshBilling() {
+  if (ui.snap?.refreshing_billing) return;
+  if (!ui.snap?.az_account.logged_in) {
+    showNotice("请先登录 Azure 账号再刷新流量与费用");
+    return;
+  }
+  if (ui.snap) {
+    ui.snap.refreshing_billing = true;
+    render();
+  }
+  try {
+    showNotice("正在拉取 Azure 流量与费用...");
+    const b = await invoke<BillingSnapshot>("refresh_billing");
+    showNotice(b.status_note || "流量与费用已刷新");
+    await refreshDashboard(false, false);
+  } catch (e) {
+    showNotice(`刷新费用失败: ${String(e)}`);
+    await refreshDashboard(false, false);
+  }
+}
+
+async function doSetBillingInterval(hours: number) {
+  try {
+    const snap = await invoke<DashboardSnapshot>("set_billing_refresh_interval", { hours });
+    ui.snap = snap;
+    if (ui.draft) ui.draft.billing.refresh_interval_hours = hours;
+    const lbl = hours >= 24 ? `${hours / 24}D` : `${hours}H`;
+    showNotice(`流量与费用自动更新周期已设为 ${lbl}`);
+    render();
+  } catch (e) {
+    showNotice(`设置周期失败: ${String(e)}`);
+  }
+}
+
+async function doRefreshAll() {
+  if (ui.refreshingAll) return;
+  ui.refreshingAll = true;
+  render();
+  try {
+    await refreshDashboard(true, false);
+    if (ui.snap?.az_account.logged_in) {
+      await invoke<BillingSnapshot>("refresh_billing").catch(() => null);
+      await refreshDashboard(false, false);
+    }
+    showNotice("已刷新 Azure CLI、授权、流量费用与 Clash 状态");
+  } finally {
+    ui.refreshingAll = false;
+    render();
+  }
+}
+
+async function doInstallAzCli() {
+  try {
+    showNotice("开始通过直连端口下载微软官方 Azure CLI 安装包...");
+    const msg = await invoke<string>("install_az_cli");
+    showNotice(msg);
+    await refreshDashboard(true, false);
+  } catch (e) {
+    showNotice(`安装失败: ${String(e)}`);
+    await refreshDashboard(false, false);
+  }
+}
+
+async function doAzLoginBrowser() {
+  if (ui.loggingIn) return;
+  syncDraftFromDom();
+  ui.loggingIn = true;
+  render();
+  try {
+    showNotice("正在拉起真实浏览器进行 Azure 授权...");
+    const acc = await invoke<AzureAccountInfo>("az_login_browser", {
+      tenant: ui.draft?.azure_tenant ?? "",
+    });
+    showNotice(`授权成功：${acc.user_name}`);
+    await refreshDashboard(true, true);
+  } catch (e) {
+    showNotice(`登录失败: ${String(e)}`);
+    await refreshDashboard(false, false);
+  } finally {
+    ui.loggingIn = false;
+    render();
+  }
+}
+
+async function doAzLoginDeviceCode() {
+  if (ui.loggingIn) return;
+  syncDraftFromDom();
+  ui.loggingIn = true;
+  ui.deviceCode = null;
+  render();
+  try {
+    showNotice("正在获取设备码...");
+    const acc = await invoke<AzureAccountInfo>("az_login_device_code", {
+      tenant: ui.draft?.azure_tenant ?? "",
+    });
+    ui.deviceCode = null;
+    showNotice(`设备码授权成功：${acc.user_name}`);
+    await refreshDashboard(true, true);
+  } catch (e) {
+    ui.deviceCode = null;
+    showNotice(`设备码登录失败: ${String(e)}`);
+    await refreshDashboard(false, false);
+  } finally {
+    ui.loggingIn = false;
+    render();
+  }
+}
+
+async function doCancelAzLogin() {
+  try {
+    await invoke("az_cancel_login");
+  } catch {
+    // ignore
+  }
+  ui.deviceCode = null;
+  ui.loggingIn = false;
+  showNotice("已取消登录");
+  render();
+}
+
+async function doAzLogout() {
+  if (ui.busy) return;
+  ui.busy = true;
+  render();
+  try {
+    const msg = await invoke<string>("az_logout");
+    ui.subscriptions = [];
+    ui.vms = [];
+    showNotice(msg);
+    await refreshDashboard(true, false);
+  } catch (e) {
+    showNotice(`退出失败: ${String(e)}`);
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+async function doLoadSubscriptions() {
+  if (ui.loadingSubs) return;
+  ui.loadingSubs = true;
+  render();
+  try {
+    ui.subscriptions = await invoke<AzureSubscriptionItem[]>("list_az_subscriptions");
+    showNotice(`已加载 ${ui.subscriptions.length} 个订阅`);
+  } catch (e) {
+    showNotice(`拉取订阅失败: ${String(e)}`);
+  } finally {
+    ui.loadingSubs = false;
+    render();
+  }
+}
+
+async function doSelectSubscription(subId: string) {
+  if (!subId || ui.busy) return;
+  ui.busy = true;
+  render();
+  try {
+    const acc = await invoke<AzureAccountInfo>("select_az_subscription", { subscriptionId: subId });
+    showNotice(`已切换至订阅: ${acc.subscription_name}`);
+    await refreshDashboard(false, true);
+  } catch (e) {
+    showNotice(`切换订阅失败: ${String(e)}`);
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+async function doScanVms() {
+  if (ui.loadingVms) return;
+  ui.loadingVms = true;
+  render();
+  try {
+    ui.vms = await invoke<AzureVmItem[]>("list_az_vms");
+    showNotice(`扫描到 ${ui.vms.length} 台虚拟机`);
+  } catch (e) {
+    showNotice(`扫描 VM 失败: ${String(e)}`);
+  } finally {
+    ui.loadingVms = false;
+    render();
+  }
+}
+
+async function doBindVm(rg: string, vmName: string) {
+  if (ui.busy) return;
+  ui.busy = true;
+  render();
+  try {
+    const net = await invoke<{ current_ip: string; nic_name: string }>("select_az_vm", {
+      resourceGroup: rg,
+      vmName,
+    });
+    showNotice(`已绑定 ${vmName}（IP: ${net.current_ip || "未分配"}）`);
+    await refreshDashboard(false, true);
+    void invoke<BillingSnapshot>("refresh_billing").catch(() => null);
+  } catch (e) {
+    showNotice(`绑定 VM 失败: ${String(e)}`);
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+async function doScanOrphans() {
+  if (ui.loadingOrphans) return;
+  ui.loadingOrphans = true;
+  render();
+  try {
+    ui.orphans = await invoke<OrphanPipItem[]>("list_orphan_pips");
+    showNotice(
+      ui.orphans.length === 0 ? "没有发现未绑定的闲置公网 IP" : `发现 ${ui.orphans.length} 个闲置公网 IP`
+    );
+  } catch (e) {
+    showNotice(`扫描失败: ${String(e)}`);
+  } finally {
+    ui.loadingOrphans = false;
+    render();
+  }
+}
+
+async function doDeleteOrphan(rg: string, pipName: string) {
+  if (ui.busy) return;
+  ui.busy = true;
+  render();
+  try {
+    const msg = await invoke<string>("cleanup_orphan_pip", { resourceGroup: rg, pipName });
+    showNotice(msg);
+    ui.orphans = ui.orphans.filter((x) => !(x.resource_group === rg && x.name === pipName));
+  } catch (e) {
+    showNotice(`删除失败: ${String(e)}`);
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+async function doTestDirectProxy() {
+  if (ui.testingDirect) return;
+  syncDraftFromDom();
+  ui.testingDirect = true;
+  ui.directTestOk = null;
+  ui.directTestMsg = "正在经直连端口探测国内基线...";
+  render();
+  try {
+    // Only persist if the proxy URL actually changed
+    if (ui.draft && ui.snap && ui.draft.azure_direct_proxy !== ui.snap.config.azure_direct_proxy) {
+      await saveCurrentSettings("已更新直连端口，正在测试...");
+    }
+    const msg = await invoke<string>("test_direct_proxy");
+    ui.directTestOk = true;
+    ui.directTestMsg = msg;
+    showNotice(msg);
+  } catch (e) {
+    const err = `直连不可用: ${String(e)}`;
+    ui.directTestOk = false;
+    ui.directTestMsg = err;
+    showNotice(err);
+  } finally {
+    ui.testingDirect = false;
+    render();
+  }
+}
+
+async function doToggleAutostart() {
+  if (!ui.snap) return;
+  try {
+    const msg = await invoke<string>("toggle_autostart", { enabled: !ui.snap.autostart });
+    showNotice(msg);
+    await refreshDashboard(false, false);
+  } catch (e) {
+    showNotice(`设置失败: ${String(e)}`);
+  }
+}
+
+async function doCreateShortcut() {
+  try {
+    const msg = await invoke<string>("create_desktop_shortcut");
+    showNotice(msg);
+  } catch (e) {
+    showNotice(`创建失败: ${String(e)}`);
+  }
+}
+
+async function openLogsModal() {
+  try {
+    ui.logs = await invoke<string[]>("get_logs");
+  } catch {
+    ui.logs = [];
+  }
+  ui.showLogs = true;
+  render();
+  const pre = document.querySelector(".log-pre");
+  if (pre) pre.scrollTop = pre.scrollHeight;
+}
+
+// ========================== Render Helpers ==========================
+
+function renderStatusBadge(snap: DashboardSnapshot): string {
+  if (snap.swapping) {
+    return `<span class="status-badge warn"><span class="dot"></span>正在换 IP</span>`;
+  }
+  if (!snap.az_cli.installed) {
+    return `<span class="status-badge dim"><span class="dot"></span>未装 CLI</span>`;
+  }
+  if (!snap.az_account.logged_in) {
+    return `<span class="status-badge warn"><span class="dot"></span>待授权</span>`;
+  }
+  if (snap.watchdog.state === "campus_offline" || snap.last_probe?.baseline_ok === false) {
+    return `<span class="status-badge warn"><span class="dot"></span>校园网离线</span>`;
+  }
+  if (snap.last_probe) {
+    if (snap.last_probe.ok) {
+      return `<span class="status-badge good"><span class="dot"></span>连通正常</span>`;
+    }
+    return `<span class="status-badge bad"><span class="dot"></span>连通异常</span>`;
+  }
+  if (!snap.config.azure_target.vm_name) {
+    return `<span class="status-badge dim"><span class="dot"></span>待选 VM</span>`;
+  }
+  return `<span class="status-badge good"><span class="dot"></span>已就绪</span>`;
+}
+
+function renderWatchdogChip(wd: WatchdogStatus): string {
+  if (wd.state === "off") return `<span class="chip dim" id="wd-chip">已关闭</span>`;
+  if (wd.state === "unconfigured") return `<span class="chip warn" id="wd-chip">待授权/选VM</span>`;
+  if (wd.state === "probing") return `<span class="chip" id="wd-chip">探测中...</span>`;
+  if (wd.state === "retrying") return `<span class="chip warn" id="wd-chip">异常·复检中</span>`;
+  if (wd.state === "swapping") return `<span class="chip warn" id="wd-chip">正在换 IP...</span>`;
+  if (wd.state === "campus_offline") {
+    return `<span class="chip warn" id="wd-chip">校园网离线 · ${fmtSec(ui.countdownSec)}</span>`;
+  }
+  if (wd.state === "cooldown") {
+    return `<span class="chip warn" id="wd-chip">冷却中 · ${fmtSec(ui.countdownSec)}</span>`;
+  }
+  if (wd.state === "tripped") {
+    return `<span class="chip bad clickable" id="btn-reset-circuit" title="点击解除熔断">已熔断 · 点击恢复</span>`;
+  }
+  return `<span class="chip" id="wd-chip">守护中 · ${fmtSec(ui.countdownSec)}</span>`;
+}
+
+function fmtCompactNum(v: number): string {
+  const rounded = Math.round(v * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function splitExpiryDate(raw: string): { line1: string; line2: string } {
+  const s = raw.trim();
+  if (!s) return { line1: "--", line2: "" };
+  const parts = s.replace(/\//g, "-").split("-").filter(Boolean);
+  if (parts.length >= 3) {
+    const y = parts[0];
+    const m = String(Number(parts[1]) || parts[1]);
+    const d = String(Number(parts[2]) || parts[2]);
+    return { line1: y, line2: `${m}/${d}` };
+  }
+  return { line1: s, line2: "" };
+}
+
+function renderMetricsCard(snap: DashboardSnapshot): string {
+  const b = snap.billing;
+  const sym = b.currency_symbol || "¥";
+
+  const usedGb = b.traffic_used_gb;
+  const freeGb = b.traffic_free_gb || 100;
+  const trafficMain = usedGb != null ? `${fmtCompactNum(usedGb)}G` : "--";
+  const trafficSub = `${fmtCompactNum(freeGb)}G`;
+  const trafficCls =
+    usedGb == null
+      ? "dim"
+      : usedGb >= freeGb
+      ? "bad"
+      : usedGb >= freeGb * 0.8
+      ? "warn"
+      : "";
+
+  const monthCost = b.month_cost;
+  const fixedCost = b.fixed_cost;
+  const costMain = monthCost != null ? `${sym} ${fmtCompactNum(monthCost)}` : "--";
+  const costSub = `${sym} ${fmtCompactNum(fixedCost)}`;
+  const costCls =
+    monthCost == null
+      ? "dim"
+      : fixedCost > 0 && monthCost > fixedCost * 1.15
+      ? "warn"
+      : "";
+
+  const balMain = b.balance != null ? `${sym} ${fmtCompactNum(b.balance)}` : "--";
+  const balCls = b.balance == null ? "dim" : b.balance < 50 ? "bad" : "good";
+
+  const exp = splitExpiryDate(b.expiry_date);
+  const expCls = exp.line1 === "--" ? "dim" : "";
+
+  const spinning = snap.refreshing_billing;
+  const tip = b.status_note
+    ? `${b.status_note}（点击卡片进入费用配置）`
+    : "点击查看或配置流量与账单费用";
+
+  return `
+    <section class="card metrics-card" id="btn-open-billing" title="${esc(tip)}">
+      <button class="card-refresh-btn ${spinning ? "spinning" : ""}" id="btn-card-refresh-billing" title="${spinning ? "正在更新流量与费用..." : "立即刷新流量与费用"}" ${spinning ? "disabled" : ""}>
+        <svg class="${spinning ? "spin" : ""}" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+          <polyline points="21 3 21 9 15 9"></polyline>
+        </svg>
+      </button>
+      <div class="metrics-grid">
+        <div class="metric-col">
+          <span class="metric-label">流量</span>
+          <div class="metric-vals">
+            <span class="metric-main ${trafficCls}">${esc(trafficMain)}</span>
+            <span class="metric-sub">${esc(trafficSub)}</span>
+          </div>
+        </div>
+        <div class="metric-col">
+          <span class="metric-label">本月使用</span>
+          <div class="metric-vals">
+            <span class="metric-main ${costCls}">${esc(costMain)}</span>
+            <span class="metric-sub">${esc(costSub)}</span>
+          </div>
+        </div>
+        <div class="metric-col">
+          <span class="metric-label">余额</span>
+          <div class="metric-vals">
+            <span class="metric-main ${balCls}">${esc(balMain)}</span>
+          </div>
+        </div>
+        <div class="metric-col">
+          <span class="metric-label">到期日</span>
+          <div class="metric-vals">
+            <span class="metric-main ${expCls}">${esc(exp.line1)}</span>
+            ${exp.line2 ? `<span class="metric-sub">${esc(exp.line2)}</span>` : ""}
+          </div>
+        </div>
+      </div>
+    </section>
+  `;
+}
+
+function renderHome(snap: DashboardSnapshot): string {
+  const target = snap.config.azure_target;
+  const displayIp = target.last_known_ip || snap.clash.node_current_ip || "未读取到 IP";
+  const hasRealIp = Boolean(target.last_known_ip || snap.clash.node_current_ip);
+  const vmBound = Boolean(target.vm_name && target.resource_group);
+
+  const probe = snap.last_probe;
+  const probeText = ui.probing
+    ? "正在测 Google 204..."
+    : probe
+    ? probe.message
+    : "尚未检测，点击测试 Google 204";
+  const probeClass = ui.probing
+    ? "dim"
+    : !probe
+    ? "dim"
+    : probe.ok
+    ? ""
+    : probe.baseline_ok === false
+    ? "warn"
+    : "bad";
+
+  const clashNode = snap.clash.node_name || snap.config.clash.node_name;
+  const clashIp = snap.clash.node_current_ip;
+  let clashBadge = `<span class="chip dim">未检测</span>`;
+  if (!snap.clash.verge_found) {
+    clashBadge = `<span class="chip bad">未找到目录</span>`;
+  } else if (!snap.clash.mihomo_running) {
+    clashBadge = `<span class="chip warn">内核未运行</span>`;
+  } else if (target.last_known_ip && clashIp && target.last_known_ip !== clashIp) {
+    clashBadge = `<span class="chip warn">待同步</span>`;
+  } else if (clashIp) {
+    clashBadge = `<span class="chip good">已同步</span>`;
+  }
+
+  const azDot = !snap.az_cli.installed ? "bad" : snap.az_account.logged_in ? "good" : "warn";
+  const azLabel = !snap.az_cli.installed
+    ? "Azure CLI 未安装"
+    : snap.az_account.logged_in
+    ? `Azure 已授权`
+    : "Azure 待登录";
+
+  const intervals = [
+    { v: 0, l: "关" },
+    { v: 1, l: "1分" },
+    { v: 2, l: "2分" },
+    { v: 5, l: "5分" },
+    { v: 10, l: "10分" },
+    { v: 30, l: "30分" },
+  ];
+
+  const vmChip = vmBound
+    ? `<span class="chip clickable" id="btn-jump-target" title="${esc(target.resource_group)}/${esc(target.vm_name)}">${esc(target.vm_name)} · ${esc(target.location || "Azure")}</span>`
+    : `<span class="chip warn clickable" id="btn-jump-target">点击绑定 VM</span>`;
+
+  return `
+    <header class="app-header">
+      <div class="brand">
+        <button class="brand-icon" id="btn-create-shortcut" title="点击创建桌面快捷方式">
+          <img class="brand-icon-img" src="${appIcon}" alt="AzureIP Guard" />
+        </button>
+        <div class="brand-text">
+          <h1>AzureIP Guard</h1>
+          <small>AZURE IP WATCHDOG</small>
+        </div>
+      </div>
+      <div class="header-right">
+        ${renderStatusBadge(snap)}
+        <button class="link-btn" id="btn-open-logs">查看运行日志</button>
+      </div>
+    </header>
+
+    <main class="home-body">
+      <div class="action-grid">
+        <button class="act-btn" id="btn-probe-top" ${ui.probing || snap.swapping ? "disabled" : ""}>${ui.probing ? "检测中..." : "立即检测"}</button>
+        <button class="act-btn primary" id="btn-swap-now" ${snap.swapping || !vmBound || !snap.az_account.logged_in ? "disabled" : ""}>${snap.swapping ? "更换中..." : "手动换 IP"}</button>
+        <button class="act-btn" id="btn-sync-clash" ${ui.syncingClash || snap.swapping || !hasRealIp ? "disabled" : ""}>${ui.syncingClash ? "同步中..." : "同步 Clash"}</button>
+      </div>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">当前 IP 与连通性</span>
+          ${vmChip}
+        </div>
+        <div class="kv-row">
+          <span class="kv-label">公网 IP</span>
+          <input class="mono-input" readonly value="${esc(displayIp)}" />
+          <button class="small-btn" id="btn-copy-ip" ${hasRealIp ? "" : "disabled"}>复制</button>
+          <button class="small-btn ghost" id="btn-refresh-ip" ${ui.busy || !vmBound || !snap.az_account.logged_in ? "disabled" : ""} title="从 Azure 读取实时公网 IP">刷新</button>
+        </div>
+        <div class="probe-row">
+          <span class="kv-label">连通性</span>
+          <span class="probe-text ${probeClass}" title="${esc(probeText)}">${esc(probeText)}</span>
+          <button class="small-btn" id="btn-probe" ${ui.probing || snap.swapping ? "disabled" : ""}>${ui.probing ? "..." : "测试"}</button>
+        </div>
+        <div class="probe-row">
+          <span class="kv-label">Clash</span>
+          <span class="probe-text ${clashIp ? "" : "dim"}" title="${esc(clashNode)} (${esc(clashIp)})">${esc(clashNode)}${clashIp ? ` · ${esc(clashIp)}` : ""}</span>
+          ${clashBadge}
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">自动换 IP 守护</span>
+          ${renderWatchdogChip(snap.watchdog)}
+        </div>
+        <div class="seg-group">
+          ${intervals
+            .map(
+              (item) =>
+                `<button class="seg-btn ${snap.watchdog.interval_min === item.v ? "active" : ""}" data-wd="${item.v}">${item.l}</button>`
+            )
+            .join("")}
+        </div>
+        <div class="wd-meta">
+          <span>上次 ${esc(snap.watchdog.last_check_time)} ${esc(snap.watchdog.last_check_result)}</span>
+          <span>今日 ${snap.watchdog.swaps_today}/${snap.watchdog.max_swaps_per_day} · 累计 ${snap.watchdog.total_swaps} 次</span>
+        </div>
+      </section>
+
+      ${renderMetricsCard(snap)}
+
+      <div class="dual-action-row">
+        <button class="dual-btn ${snap.az_account.logged_in ? "active" : ""}" id="btn-open-az">
+          <span class="dot-ind ${azDot}"></span>
+          <span>${esc(azLabel)}</span>
+        </button>
+        <button class="dual-btn ${snap.autostart ? "active" : ""}" id="btn-autostart">
+          <span class="dot-ind"></span>
+          <span>${snap.autostart ? "已开机自启" : "开机自启"}</span>
+        </button>
+      </div>
+    </main>
+
+    <footer class="app-footer">
+      <div class="footer-left">
+        <button class="adv-btn" id="btn-open-settings">模块与设置</button>
+        <span class="notice-text ${ui.notice ? "show" : ""}" id="notice-el">${esc(ui.notice)}</span>
+      </div>
+      <div class="footer-right">
+        <div class="ver-stack">
+          <span class="ver-line bridge">guard:v${esc(snap.app_version)}</span>
+          <span class="ver-line core">${snap.az_cli.installed ? `az:v${esc(snap.az_cli.version)}` : "az:未安装"}</span>
+        </div>
+        <button class="icon-btn" id="btn-refresh-all" title="刷新 Azure CLI、授权与 Clash 状态" ${ui.refreshingAll ? "disabled" : ""}>
+          <svg class="${ui.refreshingAll ? "spin" : ""}" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+            <polyline points="21 3 21 9 15 9"></polyline>
+          </svg>
+        </button>
+      </div>
+    </footer>
+  `;
+}
+
+function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
+  const tabs: { id: SettingsTab; label: string }[] = [
+    { id: "az", label: "CLI" },
+    { id: "target", label: "VM" },
+    { id: "billing", label: "费用" },
+    { id: "watchdog", label: "守护" },
+    { id: "clash", label: "Clash" },
+    { id: "history", label: "历史" },
+  ];
+
+  let body = "";
+
+  if (ui.tab === "az") {
+    const cli = snap.az_cli;
+    const acc = snap.az_account;
+    body = `
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">Azure CLI 运行环境</span>
+          <span class="chip ${cli.installed ? "good" : "bad"}">${cli.installed ? `v${esc(cli.version)}` : "未安装"}</span>
+        </div>
+        <div class="info-kv">
+          <span class="k">执行路径</span>
+          <span class="v" title="${esc(cli.az_path || "未检测到")}">${esc(cli.az_path || "未检测到")}</span>
+        </div>
+        ${
+          snap.install_progress
+            ? `<div class="progress-banner">${esc(snap.install_progress)}</div>`
+            : ""
+        }
+        <div class="btn-row">
+          <button class="small-btn primary-sm" id="btn-install-az" ${snap.installing_az ? "disabled" : ""}>${snap.installing_az ? "正在安装..." : cli.installed ? "重新安装 / 升级 MSI" : "一键安装 Azure CLI"}</button>
+          <button class="small-btn ghost" id="btn-detect-az" ${ui.refreshingAll ? "disabled" : ""}>重新检测</button>
+        </div>
+        <span class="field-hint">自动经下方直连代理下载微软官方 64 位 MSI 并静默进度安装（需 UAC 确认）。</span>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">账号授权与订阅</span>
+          <span class="chip ${acc.logged_in ? "good" : "warn"}">${acc.logged_in ? "已授权" : "未登录"}</span>
+        </div>
+        ${
+          acc.logged_in
+            ? `
+          <div class="info-kv"><span class="k">登录账号</span><span class="v" title="${esc(acc.user_name)}">${esc(acc.user_name)}</span></div>
+          <div class="info-kv"><span class="k">当前订阅</span><span class="v" title="${esc(acc.subscription_name)}">${esc(acc.subscription_name)}</span></div>
+          <div class="info-kv"><span class="k">订阅状态</span><span class="v">${esc(acc.state || "Enabled")}</span></div>
+        `
+            : `<span class="field-hint">${esc(acc.error || "请先点击下方登录按钮授权 Azure 学生订阅。")}</span>`
+        }
+        <div class="field-group" style="margin-top:8px">
+          <label class="field-label">租户 ID / 目录域名（可选，多目录或提示无订阅时填）</label>
+          <input class="mono-input" style="width:100%" id="inp-az-tenant" value="${esc(d.azure_tenant)}" placeholder="留空自动识别，或填 Tenant ID / example.edu" />
+        </div>
+        <div class="btn-row">
+          <button class="small-btn primary-sm" id="btn-az-login-browser" ${!cli.installed || ui.loggingIn ? "disabled" : ""}>${ui.loggingIn ? "授权中..." : "浏览器登录"}</button>
+          <button class="small-btn" id="btn-az-login-device" ${!cli.installed || ui.loggingIn ? "disabled" : ""}>设备码登录</button>
+          ${
+            ui.loggingIn
+              ? `<button class="small-btn danger-outline" id="btn-az-cancel-login">取消</button>`
+              : acc.logged_in
+              ? `<button class="small-btn danger-outline" id="btn-az-logout" ${ui.busy ? "disabled" : ""}>退出</button>`
+              : ""
+          }
+        </div>
+        <span class="field-hint">浏览器登录已禁用 Windows WAM 强制绑死本机账号，可直接选择持有学生订阅的微软/学校账号；详情可点右上角「日志」查看。</span>
+        ${
+          acc.logged_in
+            ? `
+          <div class="btn-row">
+            <button class="small-btn ghost" id="btn-load-subs" ${ui.loadingSubs ? "disabled" : ""}>${ui.loadingSubs ? "加载中..." : "切换订阅"}</button>
+          </div>
+          ${
+            ui.subscriptions.length > 0
+              ? `
+            <div style="margin-top:8px">
+              ${ui.subscriptions
+                .map(
+                  (sub) => `
+                <div class="list-item ${sub.id === acc.subscription_id ? "active" : ""}">
+                  <div class="list-main">
+                    <b>${esc(sub.name)}</b>
+                    <small>${esc(sub.id)} · ${esc(sub.state)}</small>
+                  </div>
+                  <button class="small-btn ${sub.id === acc.subscription_id ? "ghost" : ""}" data-sub-id="${esc(sub.id)}" ${sub.id === acc.subscription_id || ui.busy ? "disabled" : ""}>${sub.id === acc.subscription_id ? "当前" : "使用"}</button>
+                </div>
+              `
+                )
+                .join("")}
+            </div>
+          `
+              : ""
+          }
+        `
+            : ""
+        }
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">Azure 直连通道（防死锁）</span>
+          <span class="chip">${d.azure_direct_proxy ? "直连端口" : "系统直连"}</span>
+        </div>
+        <div class="kv-row">
+          <input class="mono-input" id="inp-direct-proxy" value="${esc(d.azure_direct_proxy)}" placeholder="http://127.0.0.1:7889" />
+          <button class="small-btn ghost" id="btn-test-direct" ${ui.testingDirect ? "disabled" : ""}>${ui.testingDirect ? "测试中" : "测通"}</button>
+          <button class="small-btn primary-sm" id="btn-save-settings" ${ui.busy ? "disabled" : ""}>保存</button>
+        </div>
+        ${
+          ui.directTestMsg
+            ? `<div class="inline-status ${ui.directTestOk === false ? "bad" : ""}">${esc(ui.directTestMsg)}</div>`
+            : ""
+        }
+        <span class="field-hint">所有 az 命令与校园网基线检测强制走本机 Clash DIRECT 监听端口（默认 127.0.0.1:7889），避免 Azure IP 被封时被 TUN 规则卡死。</span>
+      </section>
+    `;
+  } else if (ui.tab === "target") {
+    const t = snap.config.azure_target;
+    body = `
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">绑定的 Azure 虚拟机</span>
+          <span class="chip ${t.vm_name ? "good" : "warn"}">${t.vm_name ? esc(t.vm_name) : "未绑定"}</span>
+        </div>
+        ${
+          t.vm_name
+            ? `
+          <div class="info-kv"><span class="k">资源组</span><span class="v">${esc(t.resource_group)}</span></div>
+          <div class="info-kv"><span class="k">网卡 / 配置</span><span class="v">${esc(t.nic_name)} / ${esc(t.ip_config_name)}</span></div>
+          <div class="info-kv"><span class="k">当前公网 IP</span><span class="v">${esc(t.last_known_ip || "未分配")}</span></div>
+          <div class="info-kv"><span class="k">IP 资源名</span><span class="v" title="${esc(t.pip_name)}">${esc(t.pip_name || "无")}</span></div>
+          <div class="info-kv"><span class="k">区域 / SKU</span><span class="v">${esc(t.location)} · ${esc(t.sku_name)}${t.zones.length ? ` · Zone ${t.zones.join(",")}` : ""}</span></div>
+        `
+            : `<span class="field-hint">请先在「Azure CLI」完成登录，再点击下方按钮自动扫描并一键绑定你的日本节点虚拟机。</span>`
+        }
+        <div class="btn-row">
+          <button class="small-btn primary-sm" id="btn-scan-vms" ${!snap.az_account.logged_in || ui.loadingVms ? "disabled" : ""}>${ui.loadingVms ? "扫描中..." : "扫描订阅内 VM"}</button>
+          ${
+            t.vm_name
+              ? `<button class="small-btn ghost" id="btn-refresh-vm-net" ${ui.busy ? "disabled" : ""}>刷新详情</button>`
+              : ""
+          }
+        </div>
+        ${
+          ui.vms.length > 0
+            ? `
+          <div style="margin-top:9px">
+            ${ui.vms
+              .map(
+                (vm) => `
+              <div class="list-item ${vm.name === t.vm_name && vm.resource_group === t.resource_group ? "active" : ""}">
+                <div class="list-main">
+                  <b>${esc(vm.name)} <span style="font-weight:500;color:var(--text-muted)">(${esc(vm.location)})</span></b>
+                  <small>${esc(vm.resource_group)} · ${esc(vm.public_ips || "无公网IP")} · ${esc(vm.power_state)}</small>
+                </div>
+                <button class="small-btn" data-vm-rg="${esc(vm.resource_group)}" data-vm-name="${esc(vm.name)}" ${ui.busy ? "disabled" : ""}>绑定</button>
+              </div>
+            `
+              )
+              .join("")}
+          </div>
+        `
+            : ""
+        }
+      </section>
+
+      <section class="card">
+        <div class="card-head"><span class="card-title">换 IP 策略（学生订阅优化）</span></div>
+        <div class="radio-card ${d.swap_strategy !== "create_first" ? "selected" : ""}" data-strategy="delete_first">
+          <b>先删后建（学生订阅推荐 · 立刻释放旧 IP）</b>
+          <small>解绑并立即彻底删除旧公网 IP，3 秒后新建并绑定新 IP，不占双倍配额、不产生多余备份。</small>
+        </div>
+        <div class="radio-card ${d.swap_strategy === "create_first" ? "selected" : ""}" data-strategy="create_first">
+          <b>先建后删（需单区域公网 IP 配额 ≥ 2）</b>
+          <small>先申请新 IP 绑定到网卡，再删除旧 IP，切换瞬断时间更短且天然避免撞旧 IP。</small>
+        </div>
+        <div class="toggle-line" style="margin-top:6px">
+          <div>
+            <b>分配到相同 IP 时自动重试一次</b>
+            <small>若先删后建恰好回收分配了同一个 IP，自动再释放重申一次</small>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chk-retry-same-ip" ${d.retry_if_same_ip ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <button class="save-btn" id="btn-save-settings" ${ui.busy ? "disabled" : ""}>保存策略</button>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">闲置公网 IP 清理（防扣费）</span>
+          <button class="small-btn ghost" id="btn-scan-orphans" ${!snap.az_account.logged_in || ui.loadingOrphans ? "disabled" : ""}>${ui.loadingOrphans ? "扫描中..." : "扫描"}</button>
+        </div>
+        ${
+          ui.orphans.length === 0
+            ? `<span class="field-hint">可随时扫描资源组中未绑定网卡的孤儿公网 IP 并一键彻底释放。</span>`
+            : ui.orphans
+                .map(
+                  (p) => `
+              <div class="list-item">
+                <div class="list-main">
+                  <b>${esc(p.name)} (${esc(p.ip_address)})</b>
+                  <small>${esc(p.resource_group)} · ${esc(p.sku)} · ${esc(p.location)}</small>
+                </div>
+                <button class="small-btn danger-outline" data-orphan-rg="${esc(p.resource_group)}" data-orphan-name="${esc(p.name)}" ${ui.busy ? "disabled" : ""}>删除</button>
+              </div>
+            `
+                )
+                .join("")
+        }
+      </section>
+    `;
+  } else if (ui.tab === "billing") {
+    const b = snap.billing;
+    const sym = b.currency_symbol || "$";
+    const fx = b.exchange_rate > 0 ? b.exchange_rate : 1;
+    const isUsd = (b.raw_currency || "USD").toUpperCase() === "USD";
+    const billingIntervals = [
+      { h: 1, l: "1H" },
+      { h: 4, l: "4H" },
+      { h: 12, l: "12H" },
+      { h: 24, l: "1D" },
+      { h: 72, l: "3D" },
+    ];
+    const srcTag = (s: string) => {
+      if (s === "monitor") return "Azure Monitor 实时";
+      if (s === "cost_api") return "Cost API";
+      if (s === "usage_api") return "Usage API";
+      if (s === "azure_api") return "Azure API";
+      if (s === "estimated") return "固定费+超额估算";
+      if (s === "calibrated" || s === "config") return "本地校准/配置";
+      return "未获取";
+    };
+    const nextHint =
+      b.updated_epoch > 0
+        ? (() => {
+            const nextMs = (b.updated_epoch + d.billing.refresh_interval_hours * 3600) * 1000;
+            const dt = new Date(nextMs);
+            const mm = String(dt.getMonth() + 1).padStart(2, "0");
+            const dd = String(dt.getDate()).padStart(2, "0");
+            const hh = String(dt.getHours()).padStart(2, "0");
+            const mi = String(dt.getMinutes()).padStart(2, "0");
+            return `下次自动更新 ${mm}-${dd} ${hh}:${mi}`;
+          })()
+        : "登录后自动按周期更新";
+
+    body = `
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">当前流量与账单（原生币种 ${esc(b.raw_currency || "USD")}）</span>
+          <span class="chip ${b.traffic_used_gb != null ? "good" : "dim"}">${b.updated_at ? esc(b.updated_at) : "未刷新"}</span>
+        </div>
+        <div class="info-kv"><span class="k">本周期流量</span><span class="v">${b.traffic_used_gb != null ? `${fmtCompactNum(b.traffic_used_gb)}G` : "--"} / ${fmtCompactNum(b.traffic_free_gb)}G (${srcTag(b.traffic_source)})</span></div>
+        <div class="info-kv"><span class="k">本月使用</span><span class="v">${b.month_cost != null ? `${sym} ${fmtCompactNum(b.month_cost)}` : "--"} (${srcTag(b.cost_source)})</span></div>
+        <div class="info-kv"><span class="k">真实余额</span><span class="v">${b.balance != null ? `${sym} ${fmtCompactNum(b.balance)}` : "--"} (${srcTag(b.balance_source)})</span></div>
+        <div class="info-kv"><span class="k">到期日</span><span class="v">${esc(b.expiry_date || "--")} (${srcTag(b.expiry_source)})</span></div>
+        ${b.status_note ? `<span class="field-hint">${esc(b.status_note)}</span>` : ""}
+        <div class="btn-row">
+          <button class="small-btn primary-sm" id="btn-refresh-billing" ${snap.refreshing_billing || !snap.az_account.logged_in ? "disabled" : ""}>${snap.refreshing_billing ? "刷新中..." : "立即刷新"}</button>
+        </div>
+        <div class="btn-row">
+          <button class="small-btn ghost" id="btn-open-sponsorship">Sponsorships 余额页</button>
+          <button class="small-btn ghost" id="btn-open-eduhub">Education Hub</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">自动更新周期</span>
+          <span class="chip">${d.billing.refresh_interval_hours >= 24 ? `${d.billing.refresh_interval_hours / 24}D` : `${d.billing.refresh_interval_hours}H`}</span>
+        </div>
+        <div class="seg-group seg-5">
+          ${billingIntervals
+            .map(
+              (item) =>
+                `<button class="seg-btn ${d.billing.refresh_interval_hours === item.h ? "active" : ""}" data-bh="${item.h}">${item.l}</button>`
+            )
+            .join("")}
+        </div>
+        <div class="wd-meta">
+          <span>上次 ${esc(b.updated_at || "--:--:--")}</span>
+          <span>${esc(nextHint)}</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><span class="card-title">配额、固定扣费与兜底校准</span></div>
+        <div class="field-grid-2">
+          <div class="field-group">
+            <label class="field-label">每月免费流量 (G)</label>
+            <input class="text-input" id="inp-free-gb" type="number" step="1" value="${d.billing.free_traffic_gb}" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">流量统计起始日</label>
+            <input class="text-input" id="inp-billing-day" type="number" min="1" max="28" value="${d.billing.traffic_billing_day}" />
+          </div>
+        </div>
+        <div class="field-group">
+          <label class="field-label">本月固定扣费（USD · 如单个静态 IP 月费）</label>
+          <input class="text-input" id="inp-fixed-cost-usd" type="number" step="0.05" value="${d.billing.fixed_monthly_cost_usd}" placeholder="3.65" />
+          <span class="field-hint">${
+            isUsd
+              ? `当前账单为 USD 原生展示：$ ${fmtCompactNum(d.billing.fixed_monthly_cost_usd)}（Standard 静态 IP 约 $3.65/月）。`
+              : `已按微软当月官方汇率 ${fx.toFixed(4)} 自动折合为 ${sym} ${fmtCompactNum(d.billing.fixed_monthly_cost_usd * fx)}（Standard 静态 IP 约 $3.65/月）。`
+          }</span>
+        </div>
+        <div class="field-grid-2">
+          <div class="field-group">
+            <label class="field-label">余额兜底校准（可选）</label>
+            <input class="text-input" id="inp-manual-balance" type="number" step="0.5" value="${d.billing.manual_balance ?? ""}" placeholder="API 可用时无需填写" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">到期日兜底（可选）</label>
+            <input class="text-input" id="inp-expiry-date" value="${esc(d.billing.expiry_date)}" placeholder="API 可用时无需填写" />
+          </div>
+        </div>
+        <button class="save-btn" id="btn-save-settings" ${ui.busy ? "disabled" : ""}>保存费用与配额配置</button>
+      </section>
+    `;
+  } else if (ui.tab === "watchdog") {
+    body = `
+      <section class="card">
+        <div class="card-head"><span class="card-title">Google 204 连通性探测方式</span></div>
+        <div class="radio-card ${d.probe_mode !== "proxy_port" ? "selected" : ""}" data-pmode="clash_node">
+          <b>Clash 节点延迟 API（推荐）</b>
+          <small>直接经 Mihomo 命名管道测试指定节点（${esc(d.clash.node_name)}）访问 Google 204，即使手动切到其它节点也能准确监控 Azure 存活。</small>
+        </div>
+        <div class="radio-card ${d.probe_mode === "proxy_port" ? "selected" : ""}" data-pmode="proxy_port">
+          <b>经本地 Clash 代理端口直测</b>
+          <small>通过本地端口（如 127.0.0.1:7888 AI_GROUP）请求 Google 204 判断 HTTP 204 状态码。</small>
+        </div>
+        <div class="field-group" style="margin-top:8px">
+          <label class="field-label">连通性测试 URL</label>
+          <input class="text-input" id="inp-probe-url" value="${esc(d.probe_url)}" placeholder="http://www.gstatic.com/generate_204" />
+        </div>
+        ${
+          d.probe_mode === "proxy_port"
+            ? `
+          <div class="field-group">
+            <label class="field-label">探测用本地代理端口</label>
+            <input class="text-input" id="inp-probe-proxy" value="${esc(d.probe_proxy_url)}" placeholder="http://127.0.0.1:7888" />
+          </div>
+        `
+            : ""
+        }
+        <div class="field-group">
+          <label class="field-label">单次探测超时（毫秒）</label>
+          <input class="text-input" id="inp-probe-timeout" type="number" value="${d.probe_timeout_ms}" />
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><span class="card-title">防误判与熔断保护</span></div>
+        <div class="toggle-line">
+          <div>
+            <b>校园网直连基线自检</b>
+            <small>换 IP 前先经直连端口确认国内网通畅，校园网掉线时不误换</small>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chk-baseline" ${d.baseline_check_enabled ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="field-group" style="margin-top:6px">
+          <label class="field-label">国内基线 URL</label>
+          <input class="text-input" id="inp-baseline-url" value="${esc(d.baseline_url)}" placeholder="http://connect.rom.miui.com/generate_204" />
+        </div>
+        <div class="field-grid-2">
+          <div class="field-group">
+            <label class="field-label">异常复检次数</label>
+            <input class="text-input" id="inp-retry-count" type="number" min="1" max="5" value="${d.retry_count}" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">复检间隔（秒）</label>
+            <input class="text-input" id="inp-retry-delay" type="number" min="3" max="60" value="${d.retry_delay_sec}" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">换后冷却（分钟）</label>
+            <input class="text-input" id="inp-cooldown-min" type="number" min="1" max="60" value="${d.cooldown_min}" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">每日换 IP 上限</label>
+            <input class="text-input" id="inp-max-swaps" type="number" min="1" max="30" value="${d.max_swaps_per_day}" />
+          </div>
+        </div>
+        <button class="save-btn" id="btn-save-settings" ${ui.busy ? "disabled" : ""}>保存检测与守护参数</button>
+      </section>
+    `;
+  } else if (ui.tab === "clash") {
+    const c = snap.clash;
+    const matchedProfiles = c.local_profiles.filter((p) => p.has_target_node);
+    body = `
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">Clash Verge Rev 状态</span>
+          <span class="chip ${c.mihomo_running ? "good" : "bad"}">${c.mihomo_running ? `Mihomo ${esc(c.mihomo_version)}` : "未连接内核"}</span>
+        </div>
+        <div class="info-kv"><span class="k">活跃配置</span><span class="v">${esc(c.active_profile_name || "未识别")} (${esc(c.active_profile_file || "-")})</span></div>
+        <div class="info-kv"><span class="k">命名管道</span><span class="v" title="${esc(c.pipe_name)}">${esc(c.pipe_name ? "已自动发现" : "未发现")}</span></div>
+        <div class="info-kv"><span class="k">当前节点 IP</span><span class="v">${esc(c.node_current_ip || "未找到节点")}</span></div>
+        <div class="toggle-line" style="margin-top:4px">
+          <div>
+            <b>换 IP 后自动同步并热重载 Clash</b>
+            <small>直接原地更新节点 server 字段（不产生 .bak 备份文件）</small>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chk-clash-enabled" ${d.clash.enabled ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><span class="card-title">节点与同步配置</span></div>
+        <div class="field-group">
+          <label class="field-label">目标节点名称</label>
+          ${
+            c.available_nodes.length > 0
+              ? `
+            <select class="select-input" id="sel-clash-node" style="margin-bottom:6px">
+              ${c.available_nodes
+                .map(
+                  (n) =>
+                    `<option value="${esc(n)}" ${n === d.clash.node_name ? "selected" : ""}>${esc(n)}</option>`
+                )
+                .join("")}
+            </select>
+          `
+              : ""
+          }
+          <input class="text-input" id="inp-clash-node" value="${esc(d.clash.node_name)}" placeholder="输入 Clash 节点名称" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">Clash Verge 配置目录</label>
+          <div class="kv-row">
+            <input class="mono-input" id="inp-verge-dir" value="${esc(d.clash.verge_dir)}" />
+            <button class="small-btn ghost" id="btn-open-clash-dir">打开</button>
+          </div>
+        </div>
+        <div class="toggle-line">
+          <div>
+            <b>同时同步其它含该节点的本地配置</b>
+            <small>${matchedProfiles.map((p) => p.name).join("、") || "仅当前活跃配置"}</small>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chk-sync-extra" ${d.clash.sync_extra_profiles ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="toggle-line">
+          <div>
+            <b>优先使用 Mihomo 命名管道热重载</b>
+            <small>无需开启 9097 端口，直接兼容服务模式</small>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chk-reload-pipe" ${d.clash.reload_via_pipe ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="toggle-line">
+          <div>
+            <b>热重载后仅断开该节点的旧连接</b>
+            <small>加速重连新 IP，不影响校园网直连和其它节点会话</small>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chk-close-conns" ${d.clash.close_stale_connections ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="field-grid-2" style="margin-top:6px">
+          <div class="field-group">
+            <label class="field-label">备用 HTTP 控制器（可选）</label>
+            <input class="text-input" id="inp-http-ctrl" value="${esc(d.clash.http_controller_url)}" placeholder="http://127.0.0.1:9097" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">控制器 Secret（可选）</label>
+            <input class="text-input" id="inp-http-secret" type="password" value="${esc(d.clash.http_controller_secret)}" placeholder="留空自动管道免密" />
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="small-btn primary-sm" id="btn-save-settings" ${ui.busy ? "disabled" : ""}>保存 Clash 设置</button>
+          <button class="small-btn" id="btn-sync-clash-adv" ${ui.syncingClash ? "disabled" : ""}>立即同步测试</button>
+        </div>
+      </section>
+    `;
+  } else {
+    body = `
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">IP 更换历史（${ui.history.length}）</span>
+          ${
+            ui.history.length > 0
+              ? `<button class="small-btn danger-outline" id="btn-clear-history">清空</button>`
+              : ""
+          }
+        </div>
+        ${
+          ui.history.length === 0
+            ? `<div class="empty-state">暂无 IP 更换记录</div>`
+            : ui.history
+                .slice(0, 30)
+                .map(
+                  (h) => `
+              <div class="hist-item">
+                <div class="hist-top">
+                  <span class="hist-ip">${esc(h.old_ip || "无")} → ${esc(h.new_ip || "失败")}</span>
+                  <span class="chip ${h.success ? "good" : "bad"}">${h.trigger === "watchdog" ? "自动" : "手动"}·${h.success ? "成功" : "失败"}</span>
+                </div>
+                <div class="hist-sub">${esc(h.timestamp)} · ${h.old_pip_deleted ? "旧IP已释放" : "旧IP未释放"}${h.clash_synced ? " · Clash已热重载" : ""}${h.verify_latency_ms != null ? ` · 复测 ${h.verify_latency_ms}ms` : ""}</div>
+                ${!h.success ? `<div class="hist-sub" style="color:var(--bad-fg)">${esc(h.message)}</div>` : ""}
+              </div>
+            `
+                )
+                .join("")
+        }
+      </section>
+
+      <section class="card">
+        <div class="card-head"><span class="card-title">快捷维护</span></div>
+        <div class="btn-row">
+          <button class="small-btn ghost" id="btn-open-app-dir">打开程序配置目录</button>
+          <button class="small-btn ghost" id="btn-open-clash-dir">打开 Clash 目录</button>
+        </div>
+        <div class="btn-row">
+          <button class="small-btn ghost" id="btn-shortcut-adv">创建桌面快捷方式</button>
+          <button class="small-btn" id="btn-reset-circuit-adv">重置看门狗熔断</button>
+        </div>
+      </section>
+    `;
+  }
+
+  return `
+    <div class="adv-view">
+      <div class="adv-topbar">
+        <button class="back-btn" id="btn-back-home">← 返回</button>
+        <span class="adv-title">模块与配置</span>
+        <button class="link-btn" id="btn-open-logs">日志</button>
+      </div>
+      <div class="adv-tabs">
+        ${tabs
+          .map(
+            (t) =>
+              `<button class="adv-tab ${ui.tab === t.id ? "active" : ""}" data-tab="${t.id}">${t.label}</button>`
+          )
+          .join("")}
+      </div>
+      <div class="adv-scroll">${body}</div>
+      <div class="global-toast ${ui.notice ? "show" : ""}" id="global-toast">${esc(ui.notice)}</div>
+    </div>
+  `;
+}
+
+function renderModals(snap: DashboardSnapshot): string {
+  let html = "";
+
+  if (ui.showLogs) {
+    html += `
+      <div class="modal-mask" id="logs-mask">
+        <div class="modal-box log-modal">
+          <div class="modal-head">
+            <b>运行日志（最近 ${ui.logs.length} 条）</b>
+            <div class="modal-actions">
+              <button class="small-btn ghost" id="btn-copy-logs">复制</button>
+              <button class="small-btn ghost" id="btn-clear-logs">清空</button>
+              <button class="small-btn" id="btn-close-logs">关闭</button>
+            </div>
+          </div>
+          <pre class="log-pre">${esc(ui.logs.join("\n") || "暂无日志")}</pre>
+        </div>
+      </div>
+    `;
+  }
+
+  if (ui.deviceCode) {
+    html += `
+      <div class="modal-mask">
+        <div class="modal-box">
+          <div class="modal-head">
+            <b>Azure 设备码授权</b>
+            <button class="small-btn danger-outline" id="btn-cancel-device-login">取消</button>
+          </div>
+          <div class="modal-body">
+            <p class="modal-desc">请点击下方按钮复制设备码并打开微软验证页（<code>${esc(ui.deviceCode.url)}</code>），粘贴代码并选择持有学生订阅的账号登录：</p>
+            <div class="device-code-box">${esc(ui.deviceCode.code)}</div>
+            <button class="save-btn" id="btn-copy-open-device">复制设备码并打开登录页</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (ui.showSwapConfirm) {
+    const t = snap.config.azure_target;
+    const strat = snap.config.swap_strategy === "create_first" ? "先建后删" : "先删后建（立刻释放旧 IP）";
+    html += `
+      <div class="modal-mask" id="confirm-mask">
+        <div class="modal-box">
+          <div class="modal-head">
+            <b>确认更换 Azure 公网 IP</b>
+            <button class="small-btn ghost" id="btn-cancel-swap">取消</button>
+          </div>
+          <div class="modal-body">
+            <p class="modal-desc">
+              目标：<b>${esc(t.vm_name)}</b>（当前 IP：<code>${esc(t.last_known_ip || snap.clash.node_current_ip || "未知")}</code>）<br/>
+              策略：<b>${strat}</b><br/>
+              换完后将自动更新 Clash 节点 <b>${esc(snap.config.clash.node_name)}</b> 并热重载，随后复测 Google 204。
+            </p>
+            <div class="btn-row">
+              <button class="small-btn ghost" id="btn-cancel-swap-2">取消</button>
+              <button class="small-btn primary-sm" id="btn-confirm-swap">立即执行更换</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  return html;
+}
+
+function bindEvents() {
+  const on = (id: string, fn: () => void) => {
+    document.getElementById(id)?.addEventListener("click", fn);
+  };
+
+  // Common
+  on("btn-open-logs", () => void openLogsModal());
+  on("btn-close-logs", () => {
+    ui.showLogs = false;
+    render();
+  });
+  on("btn-copy-logs", () => void copyText(ui.logs.join("\n"), "运行日志"));
+  on("btn-clear-logs", async () => {
+    await invoke("clear_logs");
+    ui.logs = [];
+    render();
+  });
+  document.getElementById("logs-mask")?.addEventListener("click", (e) => {
+    if ((e.target as HTMLElement).id === "logs-mask") {
+      ui.showLogs = false;
+      render();
+    }
+  });
+
+  // Device code modal
+  on("btn-copy-open-device", async () => {
+    if (!ui.deviceCode) return;
+    await copyText(ui.deviceCode.code, "设备码");
+    await invoke("open_external_url", { url: ui.deviceCode.url });
+  });
+  on("btn-cancel-device-login", () => void doCancelAzLogin());
+  on("btn-az-cancel-login", () => void doCancelAzLogin());
+
+  // Confirm swap modal
+  on("btn-cancel-swap", () => {
+    ui.showSwapConfirm = false;
+    render();
+  });
+  on("btn-cancel-swap-2", () => {
+    ui.showSwapConfirm = false;
+    render();
+  });
+  on("btn-confirm-swap", () => void doManualSwap());
+
+  // Home events
+  on("btn-create-shortcut", () => void doCreateShortcut());
+  on("btn-probe-top", () => void doProbe());
+  on("btn-probe", () => void doProbe());
+  on("btn-swap-now", () => {
+    ui.showSwapConfirm = true;
+    render();
+  });
+  on("btn-sync-clash", () => void doSyncClash());
+  on("btn-copy-ip", () => {
+    const ip = ui.snap?.config.azure_target.last_known_ip || ui.snap?.clash.node_current_ip || "";
+    void copyText(ip, "公网 IP");
+  });
+  on("btn-refresh-ip", () => void doRefreshTargetIp());
+  on("btn-refresh-all", () => void doRefreshAll());
+  on("btn-autostart", () => void doToggleAutostart());
+  on("btn-reset-circuit", () => void doResetCircuit());
+  on("btn-reset-circuit-adv", () => void doResetCircuit());
+
+  on("btn-open-az", () => {
+    ui.view = "settings";
+    ui.tab = "az";
+    if (ui.snap) ui.draft = JSON.parse(JSON.stringify(ui.snap.config));
+    render();
+  });
+  on("btn-open-billing", () => {
+    ui.view = "settings";
+    ui.tab = "billing";
+    if (ui.snap) ui.draft = JSON.parse(JSON.stringify(ui.snap.config));
+    render();
+  });
+  document.getElementById("btn-card-refresh-billing")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    void doRefreshBilling();
+  });
+  on("btn-jump-target", () => {
+    ui.view = "settings";
+    ui.tab = "target";
+    if (ui.snap) ui.draft = JSON.parse(JSON.stringify(ui.snap.config));
+    render();
+  });
+  on("btn-open-settings", () => {
+    ui.view = "settings";
+    if (ui.snap) ui.draft = JSON.parse(JSON.stringify(ui.snap.config));
+    render();
+  });
+  on("btn-back-home", () => {
+    ui.view = "home";
+    render();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-wd]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const m = Number(btn.dataset.wd || "0");
+      void doSetWatchdog(m);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-bh]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const h = Number(btn.dataset.bh || "4");
+      void doSetBillingInterval(h);
+    });
+  });
+
+  // Settings tab switching
+  document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      syncDraftFromDom();
+      ui.tab = btn.dataset.tab as SettingsTab;
+      if (ui.tab === "history") {
+        await refreshHistory();
+      }
+      render();
+    });
+  });
+
+  // Settings actions
+  on("btn-install-az", () => void doInstallAzCli());
+  on("btn-detect-az", () => void doRefreshAll());
+  on("btn-az-login-browser", () => void doAzLoginBrowser());
+  on("btn-az-login-device", () => void doAzLoginDeviceCode());
+  on("btn-az-logout", () => void doAzLogout());
+  on("btn-load-subs", () => void doLoadSubscriptions());
+  on("btn-test-direct", () => void doTestDirectProxy());
+  on("btn-save-settings", () => void saveCurrentSettings());
+  on("btn-scan-vms", () => void doScanVms());
+  on("btn-refresh-vm-net", () => void doRefreshTargetIp());
+  on("btn-scan-orphans", () => void doScanOrphans());
+  on("btn-refresh-billing", () => void doRefreshBilling());
+  on("btn-open-sponsorship", () =>
+    void invoke("open_external_url", { url: "https://www.microsoftazuresponsorships.com/balance" })
+  );
+  on("btn-open-eduhub", () =>
+    void invoke("open_external_url", {
+      url: "https://portal.azure.com/#view/Microsoft_Azure_Education/EducationMenuBlade/~/overview",
+    })
+  );
+  on("btn-sync-clash-adv", async () => {
+    await saveCurrentSettings("已保存 Clash 设置，正在同步...");
+    await doSyncClash();
+  });
+  on("btn-open-clash-dir", () => void invoke("open_dir", { kind: "clash" }));
+  on("btn-open-app-dir", () => void invoke("open_dir", { kind: "app" }));
+  on("btn-shortcut-adv", () => void doCreateShortcut());
+  on("btn-clear-history", async () => {
+    await invoke("clear_history");
+    ui.history = [];
+    showNotice("已清空更换历史");
+    render();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-sub-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      void doSelectSubscription(btn.dataset.subId || "");
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-vm-name]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      void doBindVm(btn.dataset.vmRg || "", btn.dataset.vmName || "");
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-orphan-name]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      void doDeleteOrphan(btn.dataset.orphanRg || "", btn.dataset.orphanName || "");
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-strategy]").forEach((el) => {
+    el.addEventListener("click", () => {
+      if (!ui.draft) return;
+      ui.draft.swap_strategy = el.dataset.strategy || "delete_first";
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-pmode]").forEach((el) => {
+    el.addEventListener("click", () => {
+      syncDraftFromDom();
+      if (!ui.draft) return;
+      ui.draft.probe_mode = el.dataset.pmode || "clash_node";
+      render();
+    });
+  });
+
+  const selNode = document.getElementById("sel-clash-node") as HTMLSelectElement | null;
+  if (selNode) {
+    selNode.addEventListener("change", () => {
+      const inp = document.getElementById("inp-clash-node") as HTMLInputElement | null;
+      if (inp) inp.value = selNode.value;
+      if (ui.draft) ui.draft.clash.node_name = selNode.value;
+    });
+  }
+}
+
+let lastRenderedView: "home" | "settings" | null = null;
+let lastRenderedTab: SettingsTab | null = null;
+
+function render() {
+  const root = document.getElementById("app");
+  if (!root) return;
+  if (!ui.snap || !ui.draft) {
+    root.innerHTML = `<div class="empty-state" style="margin-top:260px">正在加载 AzureIP Guard ...</div>`;
+    return;
+  }
+
+  const samePage = lastRenderedView === ui.view && lastRenderedTab === ui.tab;
+  if (samePage && ui.view === "settings") {
+    syncDraftFromDom();
+  }
+  const prevScrollEl = document.querySelector(".adv-scroll") as HTMLElement | null;
+  const savedAdvScroll = samePage && prevScrollEl ? prevScrollEl.scrollTop : 0;
+  const prevLogEl = document.querySelector(".log-pre") as HTMLElement | null;
+  const savedLogScroll = prevLogEl ? prevLogEl.scrollTop : null;
+
+  const activeEl = document.activeElement as HTMLElement | null;
+  const activeTag = activeEl?.tagName ?? "";
+  const preserveInputFocus =
+    samePage &&
+    activeEl &&
+    activeEl.id &&
+    (activeTag === "INPUT" || activeTag === "SELECT" || activeTag === "TEXTAREA");
+  const activeId = preserveInputFocus ? activeEl!.id : "";
+  const selStart =
+    preserveInputFocus && activeEl instanceof HTMLInputElement ? activeEl.selectionStart : null;
+  const selEnd =
+    preserveInputFocus && activeEl instanceof HTMLInputElement ? activeEl.selectionEnd : null;
+
+  root.innerHTML =
+    (ui.view === "home" ? renderHome(ui.snap) : renderSettings(ui.snap, ui.draft)) +
+    renderModals(ui.snap);
+  lastRenderedView = ui.view;
+  lastRenderedTab = ui.tab;
+
+  bindEvents();
+
+  if (samePage && savedAdvScroll > 0) {
+    const nextScrollEl = document.querySelector(".adv-scroll") as HTMLElement | null;
+    if (nextScrollEl) {
+      nextScrollEl.scrollTop = savedAdvScroll;
+      window.requestAnimationFrame(() => {
+        const el = document.querySelector(".adv-scroll") as HTMLElement | null;
+        if (el) el.scrollTop = savedAdvScroll;
+      });
+    }
+  }
+  if (savedLogScroll !== null) {
+    const nextLogEl = document.querySelector(".log-pre") as HTMLElement | null;
+    if (nextLogEl) nextLogEl.scrollTop = savedLogScroll;
+  }
+  if (activeId) {
+    const el = document.getElementById(activeId) as HTMLElement | null;
+    if (el) {
+      el.focus({ preventScroll: true });
+      if (el instanceof HTMLInputElement && selStart !== null && selEnd !== null) {
+        try {
+          el.setSelectionRange(selStart, selEnd);
+        } catch {
+          // ignore for non-text input types like number
+        }
+      }
+    }
+  }
+}
+
+async function bootstrap() {
+  render();
+  await refreshDashboard(false, true);
+
+  await listen("state-updated", () => {
+    void refreshDashboard(false, false);
+    if (ui.showLogs) {
+      void invoke<string[]>("get_logs").then((logs) => {
+        ui.logs = logs;
+        const pre = document.querySelector(".log-pre");
+        if (pre) {
+          pre.textContent = logs.join("\n") || "暂无日志";
+          pre.scrollTop = pre.scrollHeight;
+        }
+      });
+    }
+  });
+
+  await listen<DeviceCodeNotice>("az-device-code", (ev) => {
+    ui.deviceCode = ev.payload;
+    render();
+  });
+
+  // Live 1s countdown ticker for watchdog chip
+  window.setInterval(() => {
+    if (ui.countdownSec > 0) {
+      ui.countdownSec -= 1;
+      const chip = document.getElementById("wd-chip");
+      const wd = ui.snap?.watchdog;
+      if (chip && wd) {
+        if (wd.state === "running") chip.textContent = `守护中 · ${fmtSec(ui.countdownSec)}`;
+        else if (wd.state === "cooldown") chip.textContent = `冷却中 · ${fmtSec(ui.countdownSec)}`;
+        else if (wd.state === "campus_offline") chip.textContent = `校园网离线 · ${fmtSec(ui.countdownSec)}`;
+      }
+    }
+  }, 1000);
+}
+
+void bootstrap();

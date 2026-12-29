@@ -1,0 +1,69 @@
+name: Release Windows Installer & Portable EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build NSIS installer and portable EXE
+        run: npx tauri build
+
+      - name: Generate SHA256 checksums
+        shell: pwsh
+        run: |
+          $exe = "src-tauri/target/release/azureip-guard.exe"
+          $setup = (Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1).FullName
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash
+          $setupName = Split-Path $setup -Leaf
+          @(
+            "$exeHash  azureip-guard.exe"
+            "$setupHash  $setupName"
+          ) | Out-File -FilePath "src-tauri/target/release/SHA256SUMS.txt" -Encoding ascii
+          Write-Host "Portable EXE: $exe ($exeHash)"
+          Write-Host "NSIS Setup:   $setup ($setupHash)"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: AzureIP Guard ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            src-tauri/target/release/azureip-guard.exe
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/SHA256SUMS.txt
