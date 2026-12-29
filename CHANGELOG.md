@@ -4,6 +4,37 @@
 
 ---
 
+## [v0.1.3] - 2026-12-29（「关于」页重构、历史 10 条上限与 README 重写）
+
+### 1. 版本与范围
+- 版本号由 `0.1.2` 升级至 `0.1.3`（同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`）。
+- 重构第 6 个配置标签页为「关于」，精简卡片结构，重写 `README.md`，并发布 GitHub Release `v0.1.3`。
+
+### 2. 主要变更
+- **标签页改名与布局调整**：
+  - 原 `历史` 标签页改名为 **`关于`**（`CLI | 连通 | 守护 | 费用 | Clash | 关于`）；
+  - 移除「快捷维护」卡片；
+  - 卡片顺序调整为：**版本与更新 $\to$ 关于 $\to$ IP 更换历史**。
+- **新增「关于」卡片**：
+  - 第一排左右按钮：`作者首页 zakee.fun`（`https://zakee.fun`）与 `开源首页`（`https://github.com/zakee039/azureip`）；
+  - 第二排左右按钮：`爱发电`（`https://ifdian.net/a/zakee/plan`）与 `感谢微软`（彩蛋交互按钮，每次点击在按钮上方冒出上升淡出的随机小爱心，支持连续点击叠加，无实际副作用）。
+- **IP 更换历史限制 10 条**：
+  - 后端 [config.rs](src-tauri/src/config.rs)（`MAX_HISTORY_ITEMS = 10`）与前端展示统一最多保留并展示最近 10 条 IP 更换记录，随页面自然下滑查看。
+- **重写 `README.md`**：
+  - 按 `v0.1.3` 最新模块架构与功能重写项目文档，补充模块总览表、下载安装指引、4 步快速上手与作者/爱发电链接。
+
+### 3. 涉及文件
+- `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`（版本号 `0.1.3`）
+- `src-tauri/src/config.rs`（历史记录上限收紧至 10 条）
+- `src/main.ts`、`src/style.css`（「关于」标签页改名与卡片重排、外链按钮、小爱心动效、移除快捷维护）
+- `README.md`、`CHANGELOG.md`
+
+### 4. 构建与发布
+- 通过 `tsc --noEmit && vite build`、`cargo test --offline`（4/4）；
+- 构建 `AzureIP Guard_0.1.3_x64-setup.exe` 与 `azureip-guard.exe`，推送 `main` 并发布 GitHub Release `v0.1.3`。
+
+---
+
 ## [v0.1.2] - 2026-12-29（界面与日志文案通用化精简）
 
 ### 1. 版本与范围

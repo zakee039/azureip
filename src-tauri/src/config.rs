@@ -370,19 +370,25 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     fs::write(&p, json).map_err(|e| format!("写入配置失败: {}", e))
 }
 
+const MAX_HISTORY_ITEMS: usize = 10;
+
 pub fn load_history() -> Vec<SwapHistoryItem> {
     let p = history_path();
-    fs::read_to_string(&p)
+    let mut list = fs::read_to_string(&p)
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<SwapHistoryItem>>(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if list.len() > MAX_HISTORY_ITEMS {
+        list.truncate(MAX_HISTORY_ITEMS);
+    }
+    list
 }
 
 pub fn append_history(item: SwapHistoryItem) -> Vec<SwapHistoryItem> {
     let mut list = load_history();
     list.insert(0, item);
-    if list.len() > 100 {
-        list.truncate(100);
+    if list.len() > MAX_HISTORY_ITEMS {
+        list.truncate(MAX_HISTORY_ITEMS);
     }
     let p = history_path();
     if let Ok(json) = serde_json::to_string_pretty(&list) {

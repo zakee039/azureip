@@ -5,34 +5,67 @@
 <h1 align="center">AzureIP Guard</h1>
 
 <p align="center">
-  轻量级 Windows Azure 公网 IP 自动检测、更换与 Clash Verge Rev 同步启动器（Tauri 2 + Rust + TypeScript）
+  轻量级 Windows Azure 公网 IP 自动检测、轮换与 Clash Verge Rev 同步启动器（Tauri 2 + Rust + TypeScript）
 </p>
 
 <p align="center">
-  <a href="https://github.com/zakee039/azureip/releases">下载 Releases</a>
+  <a href="https://github.com/zakee039/azureip/releases">下载 Releases</a> ·
+  <a href="CHANGELOG.md">更新日志</a> ·
+  <a href="https://zakee.fun">作者首页</a> ·
+  <a href="https://ifdian.net/a/zakee/plan">爱发电</a>
 </p>
 
 ---
 
-## 主要特性
+## 简介
 
-- **极低后台内存占用**：关闭主窗口即销毁 WebView，仅保留系统托盘与 Rust 看门狗后台线程；支持 `--background` 静默开机自启与一键创建桌面快捷方式。
-- **Azure CLI 一体化模块**：自动检测 `az` 路径与版本、一键经直连通道下载安装微软官方 64 位 MSI、支持浏览器与设备码登录、多订阅切换与目标 VM 扫描绑定。
-- **连通性双通道配置**：独立配置本地代理端口与 Azure 直连端口（默认 `http://127.0.0.1:7889`），均支持一键测通；所有 `az` 命令与基线自检走直连端口，避免代理异常时被 TUN 规则阻断。
-- **灵活换 IP 与定时轮换守护**：支持断网触发守护（`1/2/5/10/30 分`）与定时无条件轮换（`4H/12H/1D/3D/7D`）；默认采用「先删后建」策略（解绑 $\to$ 立刻删除释放旧公网 IP $\to$ 按原区域/SKU/可用区新建并绑定新 IP），内置孤儿公网 IP 清理与每日熔断保护。
-- **Clash Verge Rev 无感同步与热重载**：支持经服务模式命名管道（`verge-mihomo-production-*`）直测指定节点访问 Google `generate_204`，原地更新节点 `server` 字段（不生成 `.bak` 备份），通过命名管道 `payload` 热重载立即生效并仅断开旧节点连接。
-- **流量、费用、真实余额与双检查更新**：
-  - 实时通过 Azure Monitor 拉取 VM 本周期出站流量并对比每月免费 100G 额度；
-  - 自动查询 Azure 账单原生币种消费、`credits/balanceSummary` 实时剩余余额与到期日，并按微软当月官方汇率折算固定月费（如 Standard 静态 IP），支持 `1H / 4H / 12H / 1D / 3D` 定时刷新；
-  - 底部一键并行检查 AzureIP Guard 与 Azure CLI 更新，校验 `SHA256SUMS.txt` 后自动覆盖重启。
+**AzureIP Guard** 是一个面向 Windows 的轻量级桌面托盘工具，用于持续监控 Azure 虚拟机代理节点的连通性，并在节点异常或到达设定轮换周期时自动更换 Azure 公网 IP、立即释放旧 IP、同步更新本地 Clash Verge Rev 配置并无感热重载。
 
-## 安装与使用
+- **低后台占用**：关闭主窗口即销毁 WebView 进程，后台仅保留 Rust 系统托盘与守护线程；支持 `--background` 静默开机自启与点击左上角图标创建桌面快捷方式。
+- **双模式自动换 IP**：支持**断网触发守护**（`1 / 2 / 5 / 10 / 30 分`）与**定时轮换**（`4H / 12H / 1D / 3D / 7D`，无论当前是否连通均按周期轮换）。
+- **先删后建与孤儿 IP 清理**：默认采用「解绑 $\to$ 立即删除旧公网 IP $\to$ 按原区域 / SKU / 可用区新建并绑定新 IP」策略，不占双倍配额、不产生闲置 IP 费用；另支持「先建后删」模式与一键扫描清理未绑定公网 IP。
+- **双通道连通性探测与防误判**：支持经 Clash Verge Rev 命名管道直测指定节点访问 Google `generate_204`，也支持指定本地代理端口直测；所有 `az` CLI 命令与直连基线自检经本地直连端口执行，避免代理异常时被 TUN 规则阻断，并内置复检防抖、换后冷却与每日熔断保护。
+- **Clash Verge Rev 无感同步与热重载**：原地更新本地配置文件与 `clash-verge.yaml` 中目标节点的 `server` 字段（不产生 `.bak` 备份），通过 Mihomo 命名管道 `payload` 热重载立即生效，且仅关闭被更换节点的旧连接。
+- **流量、账单与双检查更新**：实时拉取 Azure Monitor 本周期出站流量（对比每月免费 100G 额度）、账单原生币种消费、真实剩余余额与到期日，支持 `1H / 4H / 12H / 1D / 3D` 定时更新；底部一键并行检查 **AzureIP Guard** 与 **Azure CLI** 更新，支持校验 `SHA256SUMS.txt` 后自动覆盖重启。
 
-前往 [Releases](https://github.com/zakee039/azureip/releases) 下载：
-- **安装包版**：`AzureIP.Guard_0.1.2_x64-setup.exe`（当前用户免管理员安装，自动创建开始菜单与卸载项）；
-- **绿色便携版**：`azureip-guard.exe`（单文件免安装，拷到固定目录双击即可运行）。
+---
 
-> **运行前提**：Windows 10/11（需 Microsoft Edge WebView2 Runtime，Win11 默认内置）。
+## 功能模块
+
+| 模块 | 说明 |
+| --- | --- |
+| **首页控制台** | 立即检测 / 手动换 IP / 同步 Clash、当前 IP 与延迟卡片、断网自动守护滑块、4 列流量/本月使用/余额/到期日卡片、开机自启与 4 步配置指引（`Azure登录 › 绑定VM › 设置守护 › Clash节点`） |
+| **CLI** | Azure CLI 检测与官方 64 位 MSI 一键安装/升级、浏览器与设备码授权（支持可选租户 ID 与切换订阅）、目标 VM 自动扫描绑定、闲置公网 IP 清理 |
+| **连通** | 代理端口与 Google 204 探测配置、Azure 直连端口配置（均支持独立测通）、直连基线自检与复检防抖参数 |
+| **守护** | 断网自动换 IP 守护（与首页同步）、定时轮换 IP（`关闭 / 4H / 12H / 1D / 3D / 7D`）、冷却与每日上限、先删后建 / 先建后删换 IP 策略 |
+| **费用** | 流量与账单状态详情、`1H / 4H / 12H / 1D / 3D` 更新周期、每月免费流量与起始日、USD 固定月费（自动按微软官方汇率折算）、官方余额页快捷入口 |
+| **Clash** | Clash Verge Rev 目录与 Mihomo 命名管道识别、同步节点选择、多配置同步、选择性断连与备用 HTTP 控制器配置 |
+| **关于** | AzureIP Guard 与 Azure CLI 双版本检查更新、作者首页 / 开源首页 / 爱发电 / 感谢微软、最近 10 条 IP 更换历史记录 |
+
+---
+
+## 下载与安装
+
+前往 [Releases](https://github.com/zakee039/azureip/releases) 下载最新版本：
+
+- **Windows 安装包（推荐）**：`AzureIP.Guard_0.1.3_x64-setup.exe`（当前用户免管理员安装，自动创建开始菜单与卸载项）
+- **单文件绿色便携版**：`azureip-guard.exe`（免安装，拷到固定目录双击即可运行，支持应用内校验自更新）
+- **完整性校验**：`SHA256SUMS.txt`
+
+> **运行环境**：Windows 10 / 11（需 Microsoft Edge WebView2 Runtime，Windows 11 默认内置）。
+
+---
+
+## 快速上手
+
+打开应用后，按首页底部 4 步指引依次完成（每完成一步自动置绿）：
+
+1. **Azure 登录**：点击前往 `CLI` 页，一键安装 Azure CLI 后通过浏览器或设备码登录你的 Azure 账号；
+2. **绑定 VM**：在 `CLI` 页扫描订阅内虚拟机并绑定目标 VM；
+3. **设置守护**：前往 `守护` 页开启断网自动换 IP 守护或定时轮换周期；
+4. **Clash 节点**：前往 `Clash` 页确认需要同步的节点名称，返回首页点「测试」确认连通即可。
+
+---
 
 ## 本地开发与构建
 
@@ -44,4 +77,20 @@ npm run build:portable    # 仅编译绿色单文件 azureip-guard.exe
 npm run build             # 同时构建绿色版与 Windows NSIS 安装包
 ```
 
-推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）或在 Actions 页面手动触发工作流，将自动编译并发布安装包、绿色版与 `SHA256SUMS.txt` 至 GitHub Releases。
+Rust 单元测试：
+
+```bash
+cd src-tauri
+cargo test
+```
+
+推送 `v*` 标签（如 `git tag v0.1.3 && git push origin v0.1.3`）或在 GitHub Actions 页面手动触发工作流，将自动构建并发布安装包、绿色单文件与 `SHA256SUMS.txt` 至 Releases。
+
+---
+
+## 链接与许可
+
+- 作者首页：[https://zakee.fun](https://zakee.fun)
+- 开源仓库：[https://github.com/zakee039/azureip](https://github.com/zakee039/azureip)
+- 爱发电：[https://ifdian.net/a/zakee/plan](https://ifdian.net/a/zakee/plan)
+- 开源协议：[MIT License](LICENSE)

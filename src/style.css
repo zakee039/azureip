@@ -1156,3 +1156,38 @@ input, select { user-select: text; }
   word-break: break-word;
   user-select: text;
 }
+
+/* About links & Floating Heart Effect */
+.about-btn {
+  height: 33px;
+  font-size: 12px;
+}
+.about-btn.heart-btn:active {
+  transform: scale(0.95);
+}
+
+.floating-heart {
+  position: fixed;
+  pointer-events: none;
+  z-index: 999;
+  font-size: 16px;
+  line-height: 1;
+  user-select: none;
+  will-change: transform, opacity;
+  animation: floatHeartUp 1.05s cubic-bezier(0.22, 0.72, 0.32, 1) forwards;
+}
+
+@keyframes floatHeartUp {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 0) scale(0.55) rotate(var(--rot, 0deg));
+  }
+  18% {
+    opacity: 1;
+    transform: translate(calc(-50% + var(--dx, 0px) * 0.3), -14px) scale(1.18) rotate(var(--rot, 0deg));
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--dx, 0px)), -74px) scale(0.9) rotate(var(--rot, 0deg));
+  }
+}

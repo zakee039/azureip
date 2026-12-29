@@ -1327,7 +1327,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
     { id: "watchdog", label: "守护" },
     { id: "billing", label: "费用" },
     { id: "clash", label: "Clash" },
-    { id: "history", label: "历史" },
+    { id: "history", label: "关于" },
   ];
 
   let body = "";
@@ -1934,7 +1934,22 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
 
       <section class="card">
         <div class="card-head">
-          <span class="card-title">IP 更换历史（${ui.history.length}）</span>
+          <span class="card-title">关于</span>
+          <span class="chip dim">MIT</span>
+        </div>
+        <div class="btn-row" style="margin-top:0">
+          <button class="small-btn ghost about-btn" id="btn-about-author">作者首页 zakee.fun</button>
+          <button class="small-btn ghost about-btn" id="btn-about-repo">开源首页</button>
+        </div>
+        <div class="btn-row">
+          <button class="small-btn about-btn" id="btn-about-afdian">爱发电</button>
+          <button class="small-btn ghost about-btn heart-btn" id="btn-thank-ms">感谢微软</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">IP 更换历史（${Math.min(ui.history.length, 10)}/10）</span>
           ${
             ui.history.length > 0
               ? `<button class="small-btn danger-outline" id="btn-clear-history">清空</button>`
@@ -1945,7 +1960,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
           ui.history.length === 0
             ? `<div class="empty-state">暂无 IP 更换记录</div>`
             : ui.history
-                .slice(0, 30)
+                .slice(0, 10)
                 .map(
                   (h) => `
               <div class="hist-item">
@@ -1960,18 +1975,6 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
                 )
                 .join("")
         }
-      </section>
-
-      <section class="card">
-        <div class="card-head"><span class="card-title">快捷维护</span></div>
-        <div class="btn-row">
-          <button class="small-btn ghost" id="btn-open-app-dir">打开程序配置目录</button>
-          <button class="small-btn ghost" id="btn-open-clash-dir">打开 Clash 目录</button>
-        </div>
-        <div class="btn-row">
-          <button class="small-btn ghost" id="btn-shortcut-adv">创建桌面快捷方式</button>
-          <button class="small-btn" id="btn-reset-circuit-adv">重置看门狗熔断</button>
-        </div>
       </section>
     `;
   }
@@ -2125,6 +2128,26 @@ function renderModals(snap: DashboardSnapshot): string {
   }
 
   return html;
+}
+
+function spawnThankHeart(btn: HTMLElement) {
+  const rect = btn.getBoundingClientRect();
+  const colors = ["#ff5c77", "#ff758f", "#ef476f", "#ff85a1", "#e63946"];
+  const heart = document.createElement("span");
+  heart.className = "floating-heart";
+  heart.textContent = "❤";
+  const jitterX = (Math.random() - 0.5) * Math.min(rect.width * 0.7, 70);
+  const dx = (Math.random() - 0.5) * 44;
+  const rot = (Math.random() - 0.5) * 32;
+  const size = 14 + Math.random() * 6;
+  heart.style.left = `${rect.left + rect.width / 2 + jitterX}px`;
+  heart.style.top = `${rect.top + 4}px`;
+  heart.style.fontSize = `${size.toFixed(1)}px`;
+  heart.style.color = colors[Math.floor(Math.random() * colors.length)];
+  heart.style.setProperty("--dx", `${dx.toFixed(1)}px`);
+  heart.style.setProperty("--rot", `${rot.toFixed(1)}deg`);
+  document.body.appendChild(heart);
+  window.setTimeout(() => heart.remove(), 1100);
 }
 
 function bindEvents() {
@@ -2315,8 +2338,16 @@ function bindEvents() {
     await doSyncClash();
   });
   on("btn-open-clash-dir", () => void invoke("open_dir", { kind: "clash" }));
-  on("btn-open-app-dir", () => void invoke("open_dir", { kind: "app" }));
-  on("btn-shortcut-adv", () => void doCreateShortcut());
+  on("btn-about-author", () => void invoke("open_external_url", { url: "https://zakee.fun" }));
+  on("btn-about-repo", () =>
+    void invoke("open_external_url", { url: "https://github.com/zakee039/azureip" })
+  );
+  on("btn-about-afdian", () =>
+    void invoke("open_external_url", { url: "https://ifdian.net/a/zakee/plan" })
+  );
+  document.getElementById("btn-thank-ms")?.addEventListener("click", (e) => {
+    spawnThankHeart(e.currentTarget as HTMLElement);
+  });
   on("btn-clear-history", async () => {
     await invoke("clear_history");
     ui.history = [];
