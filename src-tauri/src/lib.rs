@@ -472,7 +472,7 @@ async fn run_probe(app: AppHandle, state: State<'_, AppState>) -> Result<ProbeRe
             g.last_check_result = if res.ok {
                 format!("正常 {}ms", res.latency_ms.unwrap_or(0))
             } else if res.baseline_ok == Some(false) {
-                "校园网离线".into()
+                "直连离线".into()
             } else {
                 "连通异常".into()
             };
@@ -1411,7 +1411,7 @@ fn spawn_watchdog_thread(
                     push_log(
                         &inner,
                         "WARN",
-                        &format!("定时轮换 IP 到点但校园网直连不可达（{}），5 分钟后重试", base_msg),
+                        &format!("定时轮换 IP 到点但直连基线不可达（{}），5 分钟后重试", base_msg),
                     );
                     next_schedule_retry_at = Some(Instant::now() + Duration::from_secs(5 * 60));
                     continue;
@@ -1505,13 +1505,13 @@ fn spawn_watchdog_thread(
             continue;
         }
 
-        // If campus direct baseline is offline, DO NOT swap IP!
+        // If direct baseline is offline, DO NOT swap IP!
         if res1.baseline_ok == Some(false) {
-            push_log(&inner, "WARN", &format!("看门狗检测到校园网直连异常，跳过换 IP: {}", res1.message));
+            push_log(&inner, "WARN", &format!("看门狗检测到直连基线异常，跳过换 IP: {}", res1.message));
             if let Ok(mut g) = inner.lock() {
                 g.last_probe = Some(res1.clone());
                 g.last_check_time = res1.checked_at;
-                g.last_check_result = "校园网离线".into();
+                g.last_check_result = "直连离线".into();
                 g.watchdog_state = "campus_offline".into();
                 g.next_check_at = Some(
                     Instant::now() + Duration::from_secs(g.config.watchdog_interval_min as u64 * 60),
@@ -1570,9 +1570,9 @@ fn spawn_watchdog_thread(
             }
             if r.baseline_ok == Some(false) {
                 campus_down = true;
-                push_log(&inner, "WARN", "复检期间校园网直连不可达，取消换 IP");
+                push_log(&inner, "WARN", "复检期间直连基线不可达，取消换 IP");
                 if let Ok(mut g) = inner.lock() {
-                    g.last_check_result = "校园网离线".into();
+                    g.last_check_result = "直连离线".into();
                     g.watchdog_state = "campus_offline".into();
                     g.next_check_at = Some(
                         Instant::now() + Duration::from_secs(g.config.watchdog_interval_min as u64 * 60),
@@ -1618,7 +1618,7 @@ fn spawn_watchdog_thread(
             continue;
         }
 
-        push_log(&inner, "WARN", "连续复检均无法连通 Google 204（校园网正常），开始自动更换 Azure IP...");
+        push_log(&inner, "WARN", "连续复检均无法连通 Google 204（直连正常），开始自动更换 Azure IP...");
         let _ = execute_full_swap(&app, &inner, &swapping, "watchdog", false);
     });
 }

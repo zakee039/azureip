@@ -836,7 +836,7 @@ pub fn probe_baseline(cfg: &AppConfig) -> (bool, Option<u64>, String) {
             let ok = (200..400).contains(&code);
             (ok, Some(ms), format!("国内基线 HTTP {} · {}ms", code, ms))
         }
-        Err(e) => (false, None, format!("校园网/直连不可达: {}", e)),
+        Err(e) => (false, None, format!("直连基线不可达: {}", e)),
     }
 }
 
@@ -857,7 +857,7 @@ pub fn probe_google_connectivity(cfg: &AppConfig, check_baseline_on_fail: bool) 
     let mut final_res = result;
     final_res.baseline_ok = Some(base_ok);
     if !base_ok {
-        final_res.message = format!("校园网直连异常（{}），暂不判定 IP 被封", base_msg);
+        final_res.message = format!("直连基线异常（{}），暂不触发换 IP", base_msg);
     }
     final_res
 }

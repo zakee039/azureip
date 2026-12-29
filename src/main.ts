@@ -991,7 +991,7 @@ function renderStatusBadge(snap: DashboardSnapshot): string {
     return `<span class="status-badge warn"><span class="dot"></span>待授权</span>`;
   }
   if (snap.watchdog.state === "campus_offline" || snap.last_probe?.baseline_ok === false) {
-    return `<span class="status-badge warn"><span class="dot"></span>校园网离线</span>`;
+    return `<span class="status-badge warn"><span class="dot"></span>直连离线</span>`;
   }
   if (snap.last_probe) {
     if (snap.last_probe.ok) {
@@ -1012,7 +1012,7 @@ function renderWatchdogChip(wd: WatchdogStatus): string {
   if (wd.state === "retrying") return `<span class="chip warn" id="wd-chip">异常·复检中</span>`;
   if (wd.state === "swapping") return `<span class="chip warn" id="wd-chip">正在换 IP...</span>`;
   if (wd.state === "campus_offline") {
-    return `<span class="chip warn" id="wd-chip">校园网离线 · ${fmtSec(ui.countdownSec)}</span>`;
+    return `<span class="chip warn" id="wd-chip">直连离线 · ${fmtSec(ui.countdownSec)}</span>`;
   }
   if (wd.state === "cooldown") {
     return `<span class="chip warn" id="wd-chip">冷却中 · ${fmtSec(ui.countdownSec)}</span>`;
@@ -1370,10 +1370,10 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
           <div class="info-kv"><span class="k">当前订阅</span><span class="v" title="${esc(acc.subscription_name)}">${esc(acc.subscription_name)}</span></div>
           <div class="info-kv"><span class="k">订阅状态</span><span class="v">${esc(acc.state || "Enabled")}</span></div>
         `
-            : `<span class="field-hint">${esc(acc.error || "请先点击下方登录按钮授权 Azure 学生订阅。")}</span>`
+            : `<span class="field-hint">${esc(acc.error || "请先点击下方按钮登录 Azure 账号。")}</span>`
         }
         <div class="field-group" style="margin-top:8px">
-          <label class="field-label">租户 ID / 目录域名（可选，多目录或提示无订阅时填）</label>
+          <label class="field-label">租户 ID / 目录域名（可选）</label>
           <input class="mono-input" style="width:100%" id="inp-az-tenant" value="${esc(d.azure_tenant)}" placeholder="留空自动识别，或填 Tenant ID / example.edu" />
         </div>
         <div class="btn-row">
@@ -1387,7 +1387,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
               : ""
           }
         </div>
-        <span class="field-hint">浏览器登录已禁用 Windows WAM 强制绑死本机账号，可直接选择持有学生订阅的微软/学校账号。</span>
+        <span class="field-hint">浏览器登录会直接拉起默认浏览器，可自由选择目标 Azure 账号。</span>
         ${
           acc.logged_in
             ? `
@@ -1422,7 +1422,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
 
       <section class="card" id="sec-vm-bind">
         <div class="card-head">
-          <span class="card-title">绑定的 Azure 虚拟机（VM）</span>
+          <span class="card-title">目标虚拟机</span>
           <span class="chip ${t.vm_name ? "good" : "warn"}">${t.vm_name ? esc(t.vm_name) : "未绑定"}</span>
         </div>
         ${
@@ -1469,7 +1469,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
 
       <section class="card">
         <div class="card-head">
-          <span class="card-title">闲置公网 IP 清理（防扣费）</span>
+          <span class="card-title">闲置公网 IP 清理</span>
           <button class="small-btn ghost" id="btn-scan-orphans" ${!acc.logged_in || ui.loadingOrphans ? "disabled" : ""}>${ui.loadingOrphans ? "扫描中..." : "扫描"}</button>
         </div>
         ${
@@ -1495,12 +1495,12 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
     body = `
       <section class="card">
         <div class="card-head">
-          <span class="card-title">板块一：代理端口与连通性探测</span>
+          <span class="card-title">代理端口与连通性探测</span>
           <span class="chip">${d.probe_mode === "proxy_port" ? "代理端口" : "节点 API"}</span>
         </div>
         <div class="radio-card ${d.probe_mode !== "proxy_port" ? "selected" : ""}" data-pmode="clash_node">
           <b>Clash 节点延迟 API（推荐）</b>
-          <small>经 Mihomo 命名管道直测指定节点（${esc(d.clash.node_name || "待确认")}）访问 Google 204，即使手动切到其它节点也能准确监控 Azure 存活。</small>
+          <small>经 Mihomo 命名管道直测指定节点访问 Google 204，切换其它节点时也能准确监控目标节点存活。</small>
         </div>
         <div class="radio-card ${d.probe_mode === "proxy_port" ? "selected" : ""}" data-pmode="proxy_port">
           <b>经本地代理端口直测</b>
@@ -1532,11 +1532,11 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
 
       <section class="card">
         <div class="card-head">
-          <span class="card-title">板块二：直连端口与校园网基线</span>
+          <span class="card-title">直连端口</span>
           <span class="chip">${d.azure_direct_proxy ? "直连端口" : "系统直连"}</span>
         </div>
         <div class="field-group">
-          <label class="field-label">Azure 直连端口（防 TUN 死锁）</label>
+          <label class="field-label">Azure 直连端口</label>
           <div class="kv-row">
             <input class="mono-input" id="inp-direct-proxy" value="${esc(d.azure_direct_proxy)}" placeholder="http://127.0.0.1:7889" />
             <button class="small-btn ghost" id="btn-test-direct" ${ui.testingDirect ? "disabled" : ""}>${ui.testingDirect ? "测试中" : "测通"}</button>
@@ -1546,12 +1546,12 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
               ? `<div class="inline-status ${ui.directTestOk === false ? "bad" : ""}">${esc(ui.directTestMsg)}</div>`
               : ""
           }
-          <span class="field-hint">所有 az CLI 命令与国内基线自检走此端口，避免 Azure 节点被封时被 TUN 规则卡死。</span>
+          <span class="field-hint">所有 az CLI 命令与基线自检走此端口，避免代理异常时被 TUN 规则阻断。</span>
         </div>
         <div class="toggle-line">
           <div>
-            <b>校园网直连基线自检</b>
-            <small>换 IP 前经直连端口确认国内网通畅，校园网断线时不误换</small>
+            <b>直连基线自检</b>
+            <small>换 IP 前先经直连端口确认本地网络通畅，断网时不误换</small>
           </div>
           <label class="switch">
             <input type="checkbox" id="chk-baseline" ${d.baseline_check_enabled ? "checked" : ""} />
@@ -1559,7 +1559,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
           </label>
         </div>
         <div class="field-group" style="margin-top:6px">
-          <label class="field-label">国内基线 URL</label>
+          <label class="field-label">基线测试 URL</label>
           <input class="text-input" id="inp-baseline-url" value="${esc(d.baseline_url)}" placeholder="http://connect.rom.miui.com/generate_204" />
         </div>
         <div class="field-grid-2">
@@ -1603,7 +1603,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
     body = `
       <section class="card">
         <div class="card-head">
-          <span class="card-title">自动换 IP 守护（断网触发 · 与首页同步）</span>
+          <span class="card-title">自动换 IP 守护</span>
           ${renderWatchdogChip(wd)}
         </div>
         <div class="seg-group">
@@ -1632,7 +1632,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
 
       <section class="card">
         <div class="card-head">
-          <span class="card-title">自动换 IP（定时轮换 · 无论通不通）</span>
+          <span class="card-title">自动换 IP（定时轮换）</span>
           ${rotChip}
         </div>
         <div class="seg-group">
@@ -1647,13 +1647,13 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
           <span>上次换 IP ${esc(snap.last_swap_time || "--")}</span>
           <span>下次轮换 ${wd.auto_rotate_hours > 0 ? esc(fmtEpochShort(wd.next_rotate_epoch)) : "已关闭"}</span>
         </div>
-        <span class="field-hint">无论节点是否连通，只要距上次换 IP 达到设定周期且校园网直连正常，便自动更换新 IP 并热重载 Clash。</span>
+        <span class="field-hint">无论节点是否连通，只要距上次换 IP 达到设定周期且直连正常，便自动更换新 IP 并热重载 Clash。</span>
       </section>
 
       <section class="card">
-        <div class="card-head"><span class="card-title">换 IP 策略（学生订阅优化）</span></div>
+        <div class="card-head"><span class="card-title">换 IP 策略</span></div>
         <div class="radio-card ${d.swap_strategy !== "create_first" ? "selected" : ""}" data-strategy="delete_first">
-          <b>先删后建（学生订阅推荐 · 立刻释放旧 IP）</b>
+          <b>先删后建（立刻释放旧 IP）</b>
           <small>解绑并立即彻底删除旧公网 IP，3 秒后新建并绑定新 IP，不占双倍配额、不产生多余备份。</small>
         </div>
         <div class="radio-card ${d.swap_strategy === "create_first" ? "selected" : ""}" data-strategy="create_first">
@@ -1710,7 +1710,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
     body = `
       <section class="card">
         <div class="card-head">
-          <span class="card-title">当前流量与账单（原生币种 ${esc(b.raw_currency || "USD")}）</span>
+          <span class="card-title">当前流量与账单</span>
           <span class="chip ${b.traffic_used_gb != null ? "good" : "dim"}">${b.updated_at ? esc(b.updated_at) : "未刷新"}</span>
         </div>
         <div class="info-kv"><span class="k">本周期流量</span><span class="v">${b.traffic_used_gb != null ? `${fmtCompactNum(b.traffic_used_gb)}G` : "--"} / ${fmtCompactNum(b.traffic_free_gb)}G (${srcTag(b.traffic_source)})</span></div>
@@ -1759,7 +1759,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
           </div>
         </div>
         <div class="field-group">
-          <label class="field-label">本月固定扣费（USD · 如单个静态 IP 月费）</label>
+          <label class="field-label">本月固定扣费（USD）</label>
           <input class="text-input" id="inp-fixed-cost-usd" type="number" step="0.05" value="${d.billing.fixed_monthly_cost_usd}" placeholder="3.65" />
           <span class="field-hint">${
             isUsd
@@ -1854,7 +1854,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
         <div class="toggle-line">
           <div>
             <b>热重载后仅断开该节点的旧连接</b>
-            <small>加速重连新 IP，不影响校园网直连和其它节点会话</small>
+            <small>加速重连新 IP，不影响直连和其它节点会话</small>
           </div>
           <label class="switch">
             <input type="checkbox" id="chk-close-conns" ${d.clash.close_stale_connections ? "checked" : ""} />
@@ -2043,7 +2043,7 @@ function renderModals(snap: DashboardSnapshot): string {
             <button class="small-btn danger-outline" id="btn-cancel-device-login">取消</button>
           </div>
           <div class="modal-body">
-            <p class="modal-desc">请点击下方按钮复制设备码并打开微软验证页（<code>${esc(ui.deviceCode.url)}</code>），粘贴代码并选择持有学生订阅的账号登录：</p>
+            <p class="modal-desc">请点击下方按钮复制设备码并打开微软验证页（<code>${esc(ui.deviceCode.url)}</code>），粘贴代码并选择目标 Azure 账号登录：</p>
             <div class="device-code-box">${esc(ui.deviceCode.code)}</div>
             <button class="save-btn" id="btn-copy-open-device">复制设备码并打开登录页</button>
           </div>
@@ -2476,7 +2476,7 @@ async function bootstrap() {
       if (chip && wd) {
         if (wd.state === "running") chip.textContent = `守护中 · ${fmtSec(ui.countdownSec)}`;
         else if (wd.state === "cooldown") chip.textContent = `冷却中 · ${fmtSec(ui.countdownSec)}`;
-        else if (wd.state === "campus_offline") chip.textContent = `校园网离线 · ${fmtSec(ui.countdownSec)}`;
+        else if (wd.state === "campus_offline") chip.textContent = `直连离线 · ${fmtSec(ui.countdownSec)}`;
       }
     }
   }, 1000);

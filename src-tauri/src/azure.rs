@@ -370,7 +370,7 @@ pub fn get_account(direct_proxy: &str) -> AzureAccountInfo {
 fn friendly_login_error(raw: &str) -> String {
     if raw.contains("No subscriptions found for") {
         format!(
-            "{}（请确认登录了持有学生订阅的微软/学校账号；若订阅在特定目录，请在上方填写租户 ID 或目录域名后再登录）",
+            "{}（请确认登录了持有有效订阅的 Azure 账号；若订阅在特定目录，请在上方填写租户 ID 或目录域名后再登录）",
             raw
         )
     } else {
