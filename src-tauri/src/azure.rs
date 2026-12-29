@@ -1277,24 +1277,40 @@ fn fetch_month_cost_via_cost_mgmt(
     Ok((total_cost, if has_ip_row { Some(ip_cost) } else { None }, currency))
 }
 
-/// Fallback: try legacy Consumption usageDetails API for current cycle.
-fn fetch_month_cost_via_usage_details(
-    sub_id: &str,
-    start_ymd: &str,
-    direct_proxy: &str,
-) -> Result<(f64, String), String> {
-    let url = format!(
-        "https://management.azure.com/subscriptions/{}/providers/Microsoft.Consumption/usageDetails?api-version=2021-10-01&$filter=properties/usageStart%20ge%20'{}'",
-        sub_id, start_ymd
-    );
-    let out = run_az(&["rest", "--method", "get", "--url", &url, "-o", "json"], direct_proxy)?;
-    let val: Value = serde_json::from_str(&out).map_err(|e| format!("解析 usageDetails 失败: {}", e))?;
+struct UsageDetailsInsights {
+    row_count: usize,
+    total_cost: f64,
+    currency: String,
+    detected_free_gb: Option<f64>,
+    egress_unit_price_billing: Option<f64>,
+    egress_unit_price_usd: Option<f64>,
+    fixed_monthly_cost_billing: Option<f64>,
+}
+
+fn snap_free_gb(v: f64) -> f64 {
+    if (v - v.round()).abs() <= 0.15 {
+        v.round()
+    } else {
+        (v * 10.0).round() / 10.0
+    }
+}
+
+fn parse_usage_details_insights(val: &Value, base_free_gb: f64) -> Result<UsageDetailsInsights, String> {
     let items = val["value"]
         .as_array()
         .ok_or_else(|| "usageDetails 无数据".to_string())?;
 
-    let mut total = 0.0f64;
+    let mut total_cost = 0.0f64;
     let mut currency = String::new();
+    let mut extra_free_gb = 0.0f64;
+    let mut std_free_gb = 0.0f64;
+    let mut paid_egress_gb = 0.0f64;
+    let mut paid_egress_cost_billing = 0.0f64;
+    let mut paid_egress_usd_weighted = 0.0f64;
+    let mut non_bw_cost_billing = 0.0f64;
+    let mut all_dates: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut non_bw_dates: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     for item in items {
         let p = &item["properties"];
         let c = p["costInBillingCurrency"]
@@ -1302,7 +1318,29 @@ fn fetch_month_cost_via_usage_details(
             .or_else(|| p["cost"].as_f64())
             .or_else(|| p["pretaxCost"].as_f64())
             .unwrap_or(0.0);
-        total += c;
+        let qty = p["quantity"].as_f64().unwrap_or(0.0);
+        let unit_price = p["unitPrice"]
+            .as_f64()
+            .or_else(|| p["effectivePrice"].as_f64())
+            .unwrap_or(0.0);
+        let cat = p["meterCategory"]
+            .as_str()
+            .or_else(|| p["meterDetails"]["meterCategory"].as_str())
+            .unwrap_or("");
+        let name = p["meterName"]
+            .as_str()
+            .or_else(|| p["meterDetails"]["meterName"].as_str())
+            .unwrap_or("");
+        let date_ymd: String = p["date"]
+            .as_str()
+            .or_else(|| p["usageStart"].as_str())
+            .map(|s| s.chars().take(10).collect())
+            .unwrap_or_default();
+
+        total_cost += c;
+        if !date_ymd.is_empty() {
+            all_dates.insert(date_ymd.clone());
+        }
         if currency.is_empty() {
             if let Some(cur) = p["billingCurrencyCode"]
                 .as_str()
@@ -1311,8 +1349,88 @@ fn fetch_month_cost_via_usage_details(
                 currency = cur.to_string();
             }
         }
+
+        if cat.eq_ignore_ascii_case("Bandwidth") {
+            let name_lc = name.to_ascii_lowercase();
+            let is_std_egress = name_lc.contains("data transfer out")
+                && !name_lc.contains("intra")
+                && !name_lc.contains("inter");
+            if is_std_egress && qty > 0.0 {
+                if unit_price <= 0.0 && c <= 0.0001 {
+                    if name_lc.contains("free") {
+                        extra_free_gb += qty;
+                    } else {
+                        std_free_gb += qty;
+                    }
+                } else if unit_price > 0.0 {
+                    paid_egress_gb += qty;
+                    paid_egress_cost_billing += c;
+                    paid_egress_usd_weighted += unit_price * qty;
+                }
+            }
+        } else if c > 0.0 {
+            non_bw_cost_billing += c;
+            if !date_ymd.is_empty() {
+                non_bw_dates.insert(date_ymd);
+            }
+        }
     }
-    Ok((total, currency))
+
+    let base_free = if base_free_gb > 0.0 { base_free_gb } else { 100.0 };
+    let detected_free_gb = if paid_egress_gb > 0.0 && (extra_free_gb + std_free_gb) >= 1.0 {
+        Some(snap_free_gb(extra_free_gb + std_free_gb))
+    } else if extra_free_gb >= 1.0 && std_free_gb > 0.0 {
+        // Extra "- Free" bucket (e.g. 15G) already finished and spilled into the main $0 tier (100G)
+        Some(snap_free_gb(extra_free_gb + std_free_gb.max(base_free)))
+    } else if std_free_gb > base_free + 0.5 {
+        Some(snap_free_gb(extra_free_gb + std_free_gb))
+    } else {
+        None
+    };
+
+    let (egress_unit_price_billing, egress_unit_price_usd) =
+        if paid_egress_gb > 0.0 && paid_egress_cost_billing > 0.0 {
+            (
+                Some((paid_egress_cost_billing / paid_egress_gb * 10000.0).round() / 10000.0),
+                Some((paid_egress_usd_weighted / paid_egress_gb * 10000.0).round() / 10000.0),
+            )
+        } else {
+            (None, None)
+        };
+
+    // Require >= 2 billed days to avoid day-1 partial hourly billing skewing fixed monthly cost
+    let fixed_days = non_bw_dates.len();
+    let fixed_monthly_cost_billing = if non_bw_cost_billing > 0.0 && fixed_days >= 2 {
+        Some(((non_bw_cost_billing / fixed_days as f64) * 30.0 * 100.0).round() / 100.0)
+    } else {
+        None
+    };
+
+    Ok(UsageDetailsInsights {
+        row_count: items.len(),
+        total_cost,
+        currency,
+        detected_free_gb,
+        egress_unit_price_billing,
+        egress_unit_price_usd,
+        fixed_monthly_cost_billing,
+    })
+}
+
+/// Query Consumption usageDetails for current cycle and extract total cost + real meter pricing insights.
+fn fetch_usage_details_insights(
+    sub_id: &str,
+    start_ymd: &str,
+    base_free_gb: f64,
+    direct_proxy: &str,
+) -> Result<UsageDetailsInsights, String> {
+    let url = format!(
+        "https://management.azure.com/subscriptions/{}/providers/Microsoft.Consumption/usageDetails?api-version=2021-10-01&$filter=properties/usageStart%20ge%20'{}'",
+        sub_id, start_ymd
+    );
+    let out = run_az(&["rest", "--method", "get", "--url", &url, "-o", "json"], direct_proxy)?;
+    let val: Value = serde_json::from_str(&out).map_err(|e| format!("解析 usageDetails 失败: {}", e))?;
+    parse_usage_details_insights(&val, base_free_gb)
 }
 
 fn parse_billing_scope_from_id(id: &str) -> Option<(String, String)> {
@@ -1482,22 +1600,33 @@ fn probe_student_balance_and_expiry(direct_proxy: &str) -> CreditProbeOutcome {
     }
 }
 
-pub fn fetch_billing_and_traffic(cfg: &AppConfig, logged_in: bool, sub_id_fallback: &str) -> BillingSnapshot {
+pub fn fetch_billing_and_traffic(
+    cfg: &AppConfig,
+    logged_in: bool,
+    sub_id_fallback: &str,
+    prev: Option<&BillingSnapshot>,
+) -> BillingSnapshot {
     let bcfg = &cfg.billing;
     let now_epoch = Utc::now().timestamp();
+    let official_usd_per_gb = crate::config::official_egress_usd_per_gb(&cfg.azure_target.location);
 
     let mut snap = BillingSnapshot {
+        subscription_id: String::new(),
         traffic_used_gb: None,
         traffic_free_gb: if bcfg.free_traffic_gb > 0.0 {
             bcfg.free_traffic_gb
         } else {
             100.0
         },
+        traffic_free_source: "config".into(),
         traffic_source: "none".into(),
         month_cost: None,
         fixed_cost: bcfg.fixed_monthly_cost_usd.max(0.0),
         fixed_cost_source: "usd".into(),
         cost_source: "none".into(),
+        egress_unit_price: official_usd_per_gb,
+        egress_unit_price_usd: official_usd_per_gb,
+        egress_price_source: "official_rate".into(),
         balance: bcfg.manual_balance,
         balance_source: if bcfg.manual_balance.is_some() {
             "calibrated".into()
@@ -1516,10 +1645,23 @@ pub fn fetch_billing_and_traffic(cfg: &AppConfig, logged_in: bool, sub_id_fallba
         updated_at: Local::now().format("%H:%M:%S").to_string(),
         updated_epoch: now_epoch,
         status_note: String::new(),
+        cycle_elapsed_days: 1,
+        traffic_elapsed_days: 1,
+        remaining_days: None,
+        projected_month_traffic_gb: None,
+        budget_monthly_traffic_gb: None,
+        projected_month_cost: None,
+        cost_projection_mode: "none".into(),
+        dynamic_monthly_budget: None,
+        estimated_runway_days: None,
+        estimated_exhaust_date: String::new(),
+        cost_level: "none".into(),
+        cost_overspeed: false,
     };
 
     if !logged_in {
         snap.status_note = "Azure 未授权，仅显示本地配置值".into();
+        crate::config::recompute_billing_pace(&mut snap, bcfg);
         return snap;
     }
 
@@ -1530,8 +1672,11 @@ pub fn fetch_billing_and_traffic(cfg: &AppConfig, logged_in: bool, sub_id_fallba
     };
     if sub_id.is_empty() {
         snap.status_note = "缺少订阅 ID".into();
+        crate::config::recompute_billing_pace(&mut snap, bcfg);
         return snap;
     }
+    snap.subscription_id = sub_id.to_string();
+    let same_sub_prev = prev.filter(|p| !p.subscription_id.is_empty() && p.subscription_id == sub_id);
 
     let proxy = cfg.azure_direct_proxy.trim();
     let (start_iso, start_ymd) = compute_cycle_start_utc(bcfg.traffic_billing_day);
@@ -1556,7 +1701,7 @@ pub fn fetch_billing_and_traffic(cfg: &AppConfig, logged_in: bool, sub_id_fallba
         notes.push("未绑定 VM（无法拉取流量）".into());
     }
 
-    // 2. Balance, Official FX Rate & Expiry (query BEFORE fixed-cost conversion so we have official FX rate)
+    // 2. Balance, Official FX Rate & Expiry
     let credit = probe_student_balance_and_expiry(proxy);
     if let Some(bal_val) = credit.balance_value {
         snap.balance = Some((bal_val * 100.0).round() / 100.0);
@@ -1579,32 +1724,55 @@ pub fn fetch_billing_and_traffic(cfg: &AppConfig, logged_in: bool, sub_id_fallba
         }
     }
 
-    // 3. Month-to-date cost in native currency returned by Azure (no manual conversion)
-    match fetch_month_cost_via_cost_mgmt(sub_id, proxy) {
-        Ok((total, _ip_part, cur)) => {
-            if !cur.is_empty() {
-                snap.raw_currency = cur;
+    // 3. Query usageDetails first (gives month cost + real free traffic quota + real egress price + real fixed spend)
+    let mut detected_fixed_billing: Option<f64> = None;
+    match fetch_usage_details_insights(sub_id, &start_ymd, bcfg.free_traffic_gb, proxy) {
+        Ok(ins) if ins.row_count > 0 => {
+            if !ins.currency.is_empty() {
+                snap.raw_currency = ins.currency;
                 snap.currency_symbol = currency_code_to_symbol(&snap.raw_currency);
             }
-            snap.month_cost = Some((total * 100.0).round() / 100.0);
-            snap.cost_source = "cost_api".into();
+            snap.month_cost = Some((ins.total_cost * 100.0).round() / 100.0);
+            snap.cost_source = "usage_api".into();
+            if let Some(free_gb) = ins.detected_free_gb {
+                snap.traffic_free_gb = free_gb;
+                snap.traffic_free_source = "azure_api".into();
+            }
+            if let Some(rate_billing) = ins.egress_unit_price_billing {
+                snap.egress_unit_price = rate_billing;
+                snap.egress_price_source = "azure_api".into();
+            }
+            if let Some(rate_usd) = ins.egress_unit_price_usd {
+                snap.egress_unit_price_usd = rate_usd;
+            }
+            detected_fixed_billing = ins.fixed_monthly_cost_billing;
         }
-        Err(_) => match fetch_month_cost_via_usage_details(sub_id, &start_ymd, proxy) {
-            Ok((total, cur)) => {
+        _ => match fetch_month_cost_via_cost_mgmt(sub_id, proxy) {
+            Ok((total, _ip_part, cur)) => {
                 if !cur.is_empty() {
                     snap.raw_currency = cur;
                     snap.currency_symbol = currency_code_to_symbol(&snap.raw_currency);
                 }
                 snap.month_cost = Some((total * 100.0).round() / 100.0);
-                snap.cost_source = "usage_api".into();
+                snap.cost_source = "cost_api".into();
             }
             Err(_) => {
-                notes.push("本月账单 API 暂不可用，已按固定费+超额流量估算".into());
+                notes.push("本月账单 API 暂不可用，已按官方价格估算".into());
             }
         },
     }
 
-    // 4. Convert local USD fixed monthly cost (e.g. $3.65 static IP) into the account's native billing currency
+    // Carry forward previously detected azure_api parameters within the same subscription (e.g. start of new month)
+    if snap.traffic_free_source != "azure_api" {
+        if let Some(p) = same_sub_prev {
+            if p.traffic_free_source == "azure_api" && p.traffic_free_gb > 0.0 {
+                snap.traffic_free_gb = p.traffic_free_gb;
+                snap.traffic_free_source = "azure_api".into();
+            }
+        }
+    }
+
+    // 4. Resolve effective FX rate, real vs official egress unit price, and real vs official fixed monthly cost
     let effective_fx = if snap.raw_currency.eq_ignore_ascii_case("USD") {
         1.0
     } else if snap.exchange_rate > 0.0 && snap.exchange_rate != 1.0 {
@@ -1615,18 +1783,47 @@ pub fn fetch_billing_and_traffic(cfg: &AppConfig, logged_in: bool, sub_id_fallba
         1.0
     };
     snap.exchange_rate = effective_fx;
-    snap.fixed_cost = (bcfg.fixed_monthly_cost_usd.max(0.0) * effective_fx * 100.0).round() / 100.0;
-    snap.fixed_cost_source = if snap.raw_currency.eq_ignore_ascii_case("USD") {
-        "usd".into()
-    } else {
-        "fx_converted".into()
-    };
 
-    // Fallback estimated month cost if Cost/Usage API failed
+    if snap.egress_price_source != "azure_api" {
+        if let Some(p) = same_sub_prev.filter(|p| {
+            p.egress_price_source == "azure_api"
+                && p.egress_unit_price > 0.0
+                && p.raw_currency.eq_ignore_ascii_case(&snap.raw_currency)
+        }) {
+            snap.egress_unit_price = p.egress_unit_price;
+            snap.egress_unit_price_usd = p.egress_unit_price_usd;
+            snap.egress_price_source = "azure_api".into();
+        } else {
+            snap.egress_unit_price_usd = official_usd_per_gb;
+            snap.egress_unit_price = (official_usd_per_gb * effective_fx * 10000.0).round() / 10000.0;
+            snap.egress_price_source = "official_rate".into();
+        }
+    }
+
+    if let Some(real_fixed) = detected_fixed_billing {
+        snap.fixed_cost = real_fixed;
+        snap.fixed_cost_source = "azure_api".into();
+    } else if let Some(p) = same_sub_prev.filter(|p| {
+        p.fixed_cost_source == "azure_api"
+            && p.fixed_cost > 0.0
+            && p.raw_currency.eq_ignore_ascii_case(&snap.raw_currency)
+    }) {
+        snap.fixed_cost = p.fixed_cost;
+        snap.fixed_cost_source = "azure_api".into();
+    } else {
+        snap.fixed_cost = (bcfg.fixed_monthly_cost_usd.max(0.0) * effective_fx * 100.0).round() / 100.0;
+        snap.fixed_cost_source = if snap.raw_currency.eq_ignore_ascii_case("USD") {
+            "usd".into()
+        } else {
+            "fx_converted".into()
+        };
+    }
+
+    // Fallback estimated month cost if both usageDetails & CostManagement failed
     if snap.month_cost.is_none() {
         if let Some(used_gb) = snap.traffic_used_gb {
             let excess_gb = (used_gb - snap.traffic_free_gb).max(0.0);
-            let excess_cost = excess_gb * 0.12 * effective_fx;
+            let excess_cost = excess_gb * snap.egress_unit_price;
             snap.month_cost = Some(((snap.fixed_cost + excess_cost) * 100.0).round() / 100.0);
             snap.cost_source = "estimated".into();
         }
@@ -1637,5 +1834,149 @@ pub fn fetch_billing_and_traffic(cfg: &AppConfig, logged_in: bool, sub_id_fallba
     } else {
         notes.join("；")
     };
+    crate::config::recompute_billing_pace(&mut snap, bcfg);
     snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_usage_details_insights_student_115g_and_real_rates() {
+        let sample = serde_json::json!({
+            "value": [
+                {
+                    "properties": {
+                        "date": "2026-12-01T00:00:00Z",
+                        "meterCategory": "Bandwidth",
+                        "meterName": "Standard Data Transfer Out - Free",
+                        "quantity": 15.0,
+                        "unitPrice": 0.0,
+                        "costInBillingCurrency": 0.0,
+                        "billingCurrencyCode": "CNY"
+                    }
+                },
+                {
+                    "properties": {
+                        "date": "2026-12-10T00:00:00Z",
+                        "meterCategory": "Bandwidth",
+                        "meterName": "Standard Data Transfer Out",
+                        "quantity": 100.0,
+                        "unitPrice": 0.0,
+                        "costInBillingCurrency": 0.0,
+                        "billingCurrencyCode": "CNY"
+                    }
+                },
+                {
+                    "properties": {
+                        "date": "2026-12-26T00:00:00Z",
+                        "meterCategory": "Bandwidth",
+                        "meterName": "Standard Data Transfer Out",
+                        "quantity": 11.949,
+                        "unitPrice": 0.12,
+                        "costInBillingCurrency": 9.556,
+                        "billingCurrencyCode": "CNY"
+                    }
+                },
+                {
+                    "properties": {
+                        "date": "2026-12-01T00:00:00Z",
+                        "meterCategory": "Virtual Network",
+                        "meterName": "Standard IPv4 Static Public IP",
+                        "quantity": 24.0,
+                        "unitPrice": 0.005,
+                        "costInBillingCurrency": 0.80,
+                        "billingCurrencyCode": "CNY"
+                    }
+                },
+                {
+                    "properties": {
+                        "date": "2026-12-10T00:00:00Z",
+                        "meterCategory": "Virtual Network",
+                        "meterName": "Standard IPv4 Static Public IP",
+                        "quantity": 24.0,
+                        "unitPrice": 0.005,
+                        "costInBillingCurrency": 0.80,
+                        "billingCurrencyCode": "CNY"
+                    }
+                }
+            ]
+        });
+
+        let ins = parse_usage_details_insights(&sample, 100.0).unwrap();
+        assert_eq!(ins.currency, "CNY");
+        assert_eq!(ins.detected_free_gb, Some(115.0));
+        assert!((ins.egress_unit_price_usd.unwrap() - 0.12).abs() < 1e-4);
+        assert!((ins.egress_unit_price_billing.unwrap() - 0.7997).abs() < 1e-3);
+        // 2 non-bw billed dates (Dec 1, Dec 10), non-bw cost = 1.60 => 1.60 / 2 * 30 = 24.0
+        assert_eq!(ins.fixed_monthly_cost_billing, Some(24.0));
+    }
+
+    #[test]
+    fn test_parse_usage_details_mid_month_extra_free_spilled_to_100g() {
+        let sample = serde_json::json!({
+            "value": [
+                {
+                    "properties": {
+                        "date": "2026-12-02T00:00:00Z",
+                        "meterCategory": "Bandwidth",
+                        "meterName": "Standard Data Transfer Out - Free",
+                        "quantity": 15.0,
+                        "unitPrice": 0.0,
+                        "costInBillingCurrency": 0.0,
+                        "billingCurrencyCode": "USD"
+                    }
+                },
+                {
+                    "properties": {
+                        "date": "2026-12-05T00:00:00Z",
+                        "meterCategory": "Bandwidth",
+                        "meterName": "Standard Data Transfer Out",
+                        "quantity": 22.0,
+                        "unitPrice": 0.0,
+                        "costInBillingCurrency": 0.0,
+                        "billingCurrencyCode": "USD"
+                    }
+                }
+            ]
+        });
+        let ins = parse_usage_details_insights(&sample, 100.0).unwrap();
+        assert_eq!(ins.detected_free_gb, Some(115.0));
+        assert_eq!(ins.egress_unit_price_billing, None);
+    }
+
+    #[test]
+    fn test_parse_usage_details_regular_100g_subscription() {
+        let sample = serde_json::json!({
+            "value": [
+                {
+                    "properties": {
+                        "date": "2026-12-10T00:00:00Z",
+                        "meterCategory": "Bandwidth",
+                        "meterName": "Standard Data Transfer Out",
+                        "quantity": 100.0,
+                        "unitPrice": 0.0,
+                        "costInBillingCurrency": 0.0,
+                        "billingCurrencyCode": "USD"
+                    }
+                },
+                {
+                    "properties": {
+                        "date": "2026-12-20T00:00:00Z",
+                        "meterCategory": "Bandwidth",
+                        "meterName": "Standard Data Transfer Out",
+                        "quantity": 10.0,
+                        "unitPrice": 0.087,
+                        "costInBillingCurrency": 0.87,
+                        "billingCurrencyCode": "USD"
+                    }
+                }
+            ]
+        });
+        let ins = parse_usage_details_insights(&sample, 100.0).unwrap();
+        assert_eq!(ins.detected_free_gb, Some(100.0));
+        assert!((ins.egress_unit_price_usd.unwrap() - 0.087).abs() < 1e-4);
+        assert!((ins.egress_unit_price_billing.unwrap() - 0.087).abs() < 1e-4);
+    }
 }

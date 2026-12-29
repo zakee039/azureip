@@ -1,3 +1,4 @@
+use chrono::{Datelike, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -109,13 +110,18 @@ impl Default for BillingConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BillingSnapshot {
+    pub subscription_id: String,
     pub traffic_used_gb: Option<f64>,
     pub traffic_free_gb: f64,
-    pub traffic_source: String, // "monitor" | "none"
+    pub traffic_free_source: String, // "azure_api" | "config"
+    pub traffic_source: String,      // "monitor" | "none"
     pub month_cost: Option<f64>,
     pub fixed_cost: f64,
-    pub fixed_cost_source: String, // "fx_converted" | "usd"
-    pub cost_source: String,       // "cost_api" | "usage_api" | "estimated" | "none"
+    pub fixed_cost_source: String,   // "azure_api" | "fx_converted" | "usd"
+    pub cost_source: String,         // "cost_api" | "usage_api" | "estimated" | "none"
+    pub egress_unit_price: f64,      // effective per-GB excess egress price in native billing currency
+    pub egress_unit_price_usd: f64,  // USD reference per-GB excess egress price
+    pub egress_price_source: String, // "azure_api" | "official_rate"
     pub balance: Option<f64>,
     pub balance_source: String, // "azure_api" | "calibrated" | "none"
     pub expiry_date: String,
@@ -126,6 +132,18 @@ pub struct BillingSnapshot {
     pub updated_at: String,
     pub updated_epoch: i64, // unix seconds for cross-restart interval scheduling
     pub status_note: String,
+    pub cycle_elapsed_days: u32,
+    pub traffic_elapsed_days: u32,
+    pub remaining_days: Option<i64>,
+    pub projected_month_traffic_gb: Option<f64>,
+    pub budget_monthly_traffic_gb: Option<f64>,
+    pub projected_month_cost: Option<f64>,
+    pub cost_projection_mode: String, // "tiered" | "linear" | "none"
+    pub dynamic_monthly_budget: Option<f64>,
+    pub estimated_runway_days: Option<i64>,
+    pub estimated_exhaust_date: String,
+    pub cost_level: String,   // "none" | "normal" | "warn" | "bad"
+    pub cost_overspeed: bool, // true when elapsed_days >= 3 && projected_month_cost > dynamic_monthly_budget
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,12 +242,68 @@ pub fn billing_cache_path() -> PathBuf {
     app_data_dir().join("billing-cache.json")
 }
 
-pub fn load_billing_cache(cfg: &BillingConfig) -> BillingSnapshot {
+pub fn official_egress_usd_per_gb(location: &str) -> f64 {
+    let loc = location.trim().to_ascii_lowercase().replace([' ', '-', '_'], "");
+    if loc.is_empty() {
+        return 0.12;
+    }
+    // Zone 3 (South America)
+    if ["brazil", "chile", "mexico"].iter().any(|k| loc.contains(k)) {
+        return 0.181;
+    }
+    // Zone 2 (Asia-Pacific, Middle East, Africa — checked before "us" so "australia" stays Zone 2)
+    if [
+        "japan",
+        "asia",
+        "korea",
+        "australia",
+        "newzealand",
+        "india",
+        "singapore",
+        "hongkong",
+        "taiwan",
+        "malaysia",
+        "indonesia",
+        "uae",
+        "qatar",
+        "israel",
+        "southafrica",
+    ]
+    .iter()
+    .any(|k| loc.contains(k))
+    {
+        return 0.12;
+    }
+    // Zone 1 (North America & Europe)
+    if [
+        "us",
+        "canada",
+        "europe",
+        "uk",
+        "france",
+        "germany",
+        "sweden",
+        "norway",
+        "switzerland",
+        "poland",
+        "italy",
+        "spain",
+        "austria",
+    ]
+    .iter()
+    .any(|k| loc.contains(k))
+    {
+        return 0.087;
+    }
+    0.12
+}
+
+pub fn load_billing_cache(cfg: &BillingConfig, location: &str) -> BillingSnapshot {
     let mut snap = fs::read_to_string(billing_cache_path())
         .ok()
         .and_then(|s| serde_json::from_str::<BillingSnapshot>(&s).ok())
         .unwrap_or_default();
-    apply_billing_config_defaults(&mut snap, cfg);
+    apply_billing_config_defaults(&mut snap, cfg, location);
     snap
 }
 
@@ -252,16 +326,19 @@ pub fn currency_code_to_symbol(code: &str) -> String {
     }
 }
 
-pub fn apply_billing_config_defaults(snap: &mut BillingSnapshot, cfg: &BillingConfig) {
+pub fn apply_billing_config_defaults(snap: &mut BillingSnapshot, cfg: &BillingConfig, location: &str) {
     if snap.raw_currency.trim().is_empty() {
         snap.raw_currency = "USD".into();
     }
     snap.currency_symbol = currency_code_to_symbol(&snap.raw_currency);
-    snap.traffic_free_gb = if cfg.free_traffic_gb > 0.0 {
-        cfg.free_traffic_gb
-    } else {
-        100.0
-    };
+    if snap.traffic_free_source != "azure_api" || snap.traffic_free_gb <= 0.0 {
+        snap.traffic_free_gb = if cfg.free_traffic_gb > 0.0 {
+            cfg.free_traffic_gb
+        } else {
+            100.0
+        };
+        snap.traffic_free_source = "config".into();
+    }
     let fx = if snap.exchange_rate > 0.0 {
         snap.exchange_rate
     } else if snap.raw_currency.eq_ignore_ascii_case("USD") {
@@ -271,13 +348,21 @@ pub fn apply_billing_config_defaults(snap: &mut BillingSnapshot, cfg: &BillingCo
     } else {
         1.0
     };
-    let base_usd = cfg.fixed_monthly_cost_usd.max(0.0);
-    snap.fixed_cost = (base_usd * fx * 100.0).round() / 100.0;
-    snap.fixed_cost_source = if snap.raw_currency.eq_ignore_ascii_case("USD") {
-        "usd".into()
-    } else {
-        "fx_converted".into()
-    };
+    if snap.fixed_cost_source != "azure_api" {
+        let base_usd = cfg.fixed_monthly_cost_usd.max(0.0);
+        snap.fixed_cost = (base_usd * fx * 100.0).round() / 100.0;
+        snap.fixed_cost_source = if snap.raw_currency.eq_ignore_ascii_case("USD") {
+            "usd".into()
+        } else {
+            "fx_converted".into()
+        };
+    }
+    if snap.egress_price_source != "azure_api" || snap.egress_unit_price <= 0.0 {
+        let usd_rate = official_egress_usd_per_gb(location);
+        snap.egress_unit_price_usd = usd_rate;
+        snap.egress_unit_price = (usd_rate * fx * 10000.0).round() / 10000.0;
+        snap.egress_price_source = "official_rate".into();
+    }
     if snap.balance_source != "azure_api" {
         snap.balance = cfg.manual_balance;
         snap.balance_source = if cfg.manual_balance.is_some() {
@@ -294,6 +379,189 @@ pub fn apply_billing_config_defaults(snap: &mut BillingSnapshot, cfg: &BillingCo
             "config".into()
         };
     }
+    recompute_billing_pace(snap, cfg);
+}
+
+fn parse_expiry_date(raw: &str) -> Option<NaiveDate> {
+    let cleaned = raw.trim().replace('/', "-");
+    let head = cleaned.split('T').next().unwrap_or(&cleaned).trim();
+    let parts: Vec<&str> = head.split('-').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 3 {
+        let y = parts[0].parse::<i32>().ok()?;
+        let m = parts[1].parse::<u32>().ok()?;
+        let d = parts[2].parse::<u32>().ok()?;
+        return NaiveDate::from_ymd_opt(y, m, d);
+    }
+    NaiveDate::parse_from_str(head, "%Y-%m-%d").ok()
+}
+
+pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig, today: NaiveDate) {
+    let day = cfg.traffic_billing_day.clamp(1, 28);
+    let (ty, tm) = if today.day() >= day {
+        (today.year(), today.month())
+    } else if today.month() == 1 {
+        (today.year() - 1, 12)
+    } else {
+        (today.year(), today.month() - 1)
+    };
+    let traffic_start = NaiveDate::from_ymd_opt(ty, tm, day)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today));
+    let traffic_elapsed = (today - traffic_start).num_days().max(0) as u32 + 1;
+    snap.traffic_elapsed_days = traffic_elapsed;
+
+    let cost_start = if snap.cost_source == "cost_api" {
+        NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today)
+    } else {
+        traffic_start
+    };
+    let elapsed = (today - cost_start).num_days().max(0) as u32 + 1;
+    snap.cycle_elapsed_days = elapsed;
+
+    let rem_days = parse_expiry_date(&snap.expiry_date).map(|exp| (exp - today).num_days());
+    snap.remaining_days = rem_days;
+
+    snap.dynamic_monthly_budget = match snap.balance {
+        Some(bal) if bal.is_finite() => {
+            if bal <= 0.0 {
+                Some(0.0)
+            } else {
+                match rem_days {
+                    Some(rem) if rem <= 0 => Some(0.0),
+                    Some(rem) if rem < 30 => Some((bal * 100.0).round() / 100.0),
+                    Some(rem) => Some(((bal / rem as f64) * 30.0 * 100.0).round() / 100.0),
+                    None => None,
+                }
+            }
+        }
+        _ => None,
+    };
+
+    snap.projected_month_traffic_gb = match snap.traffic_used_gb {
+        Some(gb) if gb.is_finite() => {
+            Some(((gb / traffic_elapsed as f64) * 30.0 * 100.0).round() / 100.0)
+        }
+        _ => None,
+    };
+
+    let effective_fx = if snap.raw_currency.eq_ignore_ascii_case("USD") {
+        1.0
+    } else if snap.exchange_rate > 0.0 {
+        snap.exchange_rate
+    } else if snap.raw_currency.eq_ignore_ascii_case("CNY") {
+        7.0
+    } else {
+        1.0
+    };
+    let per_gb_cost = if snap.egress_unit_price > 0.0 && snap.egress_unit_price.is_finite() {
+        snap.egress_unit_price
+    } else {
+        0.12 * effective_fx
+    };
+    let free_gb = if snap.traffic_free_gb > 0.0 {
+        snap.traffic_free_gb
+    } else if cfg.free_traffic_gb > 0.0 {
+        cfg.free_traffic_gb
+    } else {
+        100.0
+    };
+    snap.budget_monthly_traffic_gb = match snap.dynamic_monthly_budget {
+        Some(c) if c.is_finite() => {
+            if c <= 0.0 {
+                Some(0.0)
+            } else {
+                let extra_budget = (c - snap.fixed_cost.max(0.0)).max(0.0);
+                let extra_gb = if per_gb_cost > 0.0 {
+                    extra_budget / per_gb_cost
+                } else {
+                    0.0
+                };
+                Some(((free_gb + extra_gb) * 10.0).round() / 10.0)
+            }
+        }
+        _ => None,
+    };
+
+    let a_linear = match snap.month_cost {
+        Some(b) if b.is_finite() => Some((b / elapsed as f64) * 30.0),
+        _ => None,
+    };
+    let a_tiered = match snap.projected_month_traffic_gb {
+        Some(proj_gb) if proj_gb.is_finite() => {
+            let excess_proj = (proj_gb - free_gb).max(0.0);
+            Some(snap.fixed_cost.max(0.0) + excess_proj * per_gb_cost)
+        }
+        _ => None,
+    };
+    match (a_linear, a_tiered) {
+        (Some(lin), Some(tier)) => {
+            if tier >= lin {
+                snap.projected_month_cost = Some((tier * 100.0).round() / 100.0);
+                snap.cost_projection_mode = "tiered".into();
+            } else {
+                snap.projected_month_cost = Some((lin * 100.0).round() / 100.0);
+                snap.cost_projection_mode = "linear".into();
+            }
+        }
+        (Some(lin), None) => {
+            snap.projected_month_cost = Some((lin * 100.0).round() / 100.0);
+            snap.cost_projection_mode = "linear".into();
+        }
+        (None, Some(tier)) if snap.month_cost.is_some() => {
+            snap.projected_month_cost = Some((tier * 100.0).round() / 100.0);
+            snap.cost_projection_mode = "tiered".into();
+        }
+        _ => {
+            snap.projected_month_cost = None;
+            snap.cost_projection_mode = "none".into();
+        }
+    }
+
+    match (snap.balance, snap.projected_month_cost) {
+        (Some(bal), Some(a)) if bal.is_finite() && a.is_finite() => {
+            if bal <= 0.0 {
+                snap.estimated_runway_days = Some(0);
+                snap.estimated_exhaust_date = today.format("%Y-%m-%d").to_string();
+            } else if a <= 0.01 {
+                snap.estimated_runway_days = None;
+                snap.estimated_exhaust_date.clear();
+            } else {
+                let daily_burn = a / 30.0;
+                let days = (bal / daily_burn).floor().clamp(0.0, 36500.0) as i64;
+                snap.estimated_runway_days = Some(days);
+                snap.estimated_exhaust_date = today
+                    .checked_add_days(chrono::Days::new(days as u64))
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default();
+            }
+        }
+        _ => {
+            snap.estimated_runway_days = None;
+            snap.estimated_exhaust_date.clear();
+        }
+    }
+
+    match (snap.month_cost, snap.projected_month_cost) {
+        (Some(b), Some(a)) => {
+            let over_budget = snap.dynamic_monthly_budget.is_some_and(|c| b > c);
+            let fixed_ref = snap.fixed_cost.max(0.0) + 1.0;
+            snap.cost_level = if over_budget {
+                "bad".into()
+            } else if a < fixed_ref {
+                "normal".into()
+            } else {
+                "warn".into()
+            };
+            snap.cost_overspeed = elapsed >= 3 && snap.dynamic_monthly_budget.is_some_and(|c| a > c);
+        }
+        _ => {
+            snap.cost_level = "none".into();
+            snap.cost_overspeed = false;
+        }
+    }
+}
+
+pub fn recompute_billing_pace(snap: &mut BillingSnapshot, cfg: &BillingConfig) {
+    recompute_billing_pace_at(snap, cfg, Local::now().date_naive());
 }
 
 pub fn runtime_log_path() -> PathBuf {
@@ -497,5 +765,114 @@ Write-Output 'CREATED';"#,
         Ok("桌面快捷方式已存在".into())
     } else {
         Ok("已在桌面创建 AzureIP Guard 快捷方式".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_snap(
+        traffic_gb: Option<f64>,
+        free_gb: f64,
+        month_cost: Option<f64>,
+        fixed_cost: f64,
+        balance: Option<f64>,
+        expiry: &str,
+    ) -> BillingSnapshot {
+        BillingSnapshot {
+            traffic_used_gb: traffic_gb,
+            traffic_free_gb: free_gb,
+            month_cost,
+            fixed_cost,
+            balance,
+            expiry_date: expiry.into(),
+            raw_currency: "CNY".into(),
+            exchange_rate: 6.66455,
+            egress_unit_price: 0.7997,
+            egress_unit_price_usd: 0.12,
+            egress_price_source: "azure_api".into(),
+            cost_source: "usage_api".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_cost_pace_normal_warn_overspeed_and_red() {
+        let cfg = BillingConfig {
+            traffic_billing_day: 1,
+            ..Default::default()
+        };
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+
+        // 1. Tiered consistency: traffic 132.3G (proj 136.86G > 133.1G budget) => tiered cost 41.60 > 38.64 => warn + overspeed (!)
+        let mut s = make_snap(Some(132.3), 115.0, Some(32.1), 24.12, Some(329.7), "2027-09-11");
+        recompute_billing_pace_at(&mut s, &cfg, today);
+        assert_eq!(s.cycle_elapsed_days, 29);
+        assert_eq!(s.traffic_elapsed_days, 29);
+        assert_eq!(s.remaining_days, Some(256));
+        assert_eq!(s.dynamic_monthly_budget, Some(38.64));
+        assert_eq!(s.projected_month_traffic_gb, Some(136.86));
+        assert_eq!(s.budget_monthly_traffic_gb, Some(133.2));
+        assert_eq!(s.projected_month_cost, Some(41.6));
+        assert_eq!(s.cost_projection_mode, "tiered");
+        assert_eq!(s.cost_level, "warn");
+        assert!(s.cost_overspeed);
+
+        // 2. Within budget (traffic 120G -> proj 124.14G < 133.2G, tiered cost 31.43 < 38.64) => warn, NO overspeed
+        let mut s_ok = make_snap(Some(120.0), 115.0, Some(27.0), 24.12, Some(329.7), "2027-09-11");
+        recompute_billing_pace_at(&mut s_ok, &cfg, today);
+        assert_eq!(s_ok.cost_level, "warn");
+        assert!(!s_ok.cost_overspeed);
+
+        // 3. Normal (within free traffic & projected < fixed + 1): day 20, traffic=50G (proj 75G <= 115G), b=16.0 => normal
+        let day20 = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let mut s_norm = make_snap(Some(50.0), 115.0, Some(16.0), 24.3, Some(330.4), "2027-09-11");
+        recompute_billing_pace_at(&mut s_norm, &cfg, day20);
+        assert_eq!(s_norm.projected_month_cost, Some(24.3));
+        assert_eq!(s_norm.cost_level, "normal");
+        assert!(!s_norm.cost_overspeed);
+
+        // 4. Non-traffic overspend still caught by linear max(): day 15, low traffic (20G), high cost (22.0 -> linear 44.0 > c) => warn + overspeed (!)
+        let day15 = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let mut s_fast = make_snap(Some(20.0), 115.0, Some(22.0), 24.3, Some(330.4), "2027-09-11");
+        recompute_billing_pace_at(&mut s_fast, &cfg, day15);
+        assert_eq!(s_fast.cost_projection_mode, "linear");
+        assert_eq!(s_fast.projected_month_cost, Some(44.0));
+        assert_eq!(s_fast.cost_level, "warn");
+        assert!(s_fast.cost_overspeed);
+
+        // 5. High priority red: actual spend b > c (even when traffic is low)
+        let mut s_red = make_snap(Some(10.0), 115.0, Some(12.0), 24.3, Some(10.0), "2027-01-18");
+        recompute_billing_pace_at(&mut s_red, &cfg, today);
+        assert_eq!(s_red.remaining_days, Some(20));
+        // < 30 days remaining caps dynamic budget at remaining balance (10.0)
+        assert_eq!(s_red.dynamic_monthly_budget, Some(10.0));
+        assert_eq!(s_red.cost_level, "bad");
+        assert!(s_red.cost_overspeed);
+
+        // 6. Early month guard (day 1-2): b=4.0, a=60.0 > c => warn, no overspeed alarm yet
+        let day2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let mut s_early = make_snap(Some(10.0), 115.0, Some(4.0), 24.3, Some(330.4), "2027-09-11");
+        recompute_billing_pace_at(&mut s_early, &cfg, day2);
+        assert_eq!(s_early.cycle_elapsed_days, 2);
+        assert_eq!(s_early.cost_level, "warn");
+        assert!(!s_early.cost_overspeed);
+
+        // 7. Missing expiry date => c is None, never falsely red or overspeed
+        let mut s_no_exp = make_snap(Some(132.3), 115.0, Some(99.0), 24.3, Some(330.4), "");
+        recompute_billing_pace_at(&mut s_no_exp, &cfg, today);
+        assert_eq!(s_no_exp.dynamic_monthly_budget, None);
+        assert_eq!(s_no_exp.cost_level, "warn");
+        assert!(!s_no_exp.cost_overspeed);
+    }
+
+    #[test]
+    fn test_official_egress_regional_rates() {
+        assert!((official_egress_usd_per_gb("eastus") - 0.087).abs() < 1e-6);
+        assert!((official_egress_usd_per_gb("westeurope") - 0.087).abs() < 1e-6);
+        assert!((official_egress_usd_per_gb("japaneast") - 0.12).abs() < 1e-6);
+        assert!((official_egress_usd_per_gb("australiaeast") - 0.12).abs() < 1e-6);
+        assert!((official_egress_usd_per_gb("brazilsouth") - 0.181).abs() < 1e-6);
     }
 }

@@ -437,6 +437,7 @@ input, select { user-select: text; }
 }
 
 .metric-col {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -448,6 +449,196 @@ input, select { user-select: text; }
 }
 .metric-col:last-child {
   border-right: none;
+}
+
+.metric-main-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  max-width: 100%;
+}
+
+.cost-alert-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--bad-bg);
+  border: 1px solid #f0b6b6;
+  color: var(--bad-fg);
+  font-family: "Segoe UI", sans-serif;
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+/* Hover popover on Home Metrics columns */
+.metric-popover {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 9px);
+  transform: translateX(-50%) translateY(4px);
+  width: max-content;
+  max-width: 248px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(25, 49, 52, 0.96);
+  color: #e4f2f0;
+  text-align: left;
+  box-shadow: 0 10px 24px rgba(15, 35, 38, 0.24);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s ease;
+  z-index: 25;
+}
+.metric-popover::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  transform: translateX(-50%);
+  border: 5px solid transparent;
+  border-top-color: rgba(25, 49, 52, 0.96);
+}
+.metric-col.has-popover:hover .metric-popover {
+  opacity: 1;
+  visibility: visible;
+  transform: translateX(-50%) translateY(0);
+}
+/* Edge-safe alignment for first & last metric columns */
+.metric-col.pop-left .metric-popover {
+  left: 0;
+  transform: translateY(4px);
+}
+.metric-col.pop-left .metric-popover::after {
+  left: 42px;
+  transform: none;
+}
+.metric-col.pop-left:hover .metric-popover {
+  transform: translateY(0);
+}
+.metric-col.pop-right .metric-popover {
+  left: auto;
+  right: 0;
+  transform: translateY(4px);
+}
+.metric-col.pop-right .metric-popover::after {
+  left: auto;
+  right: 38px;
+  transform: none;
+}
+.metric-col.pop-right:hover .metric-popover {
+  transform: translateY(0);
+}
+
+.mp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+.mp-head b {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #ffffff;
+  white-space: nowrap;
+}
+.mp-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+  background: rgba(255, 255, 255, 0.14);
+  color: #d7ecea;
+}
+.mp-tag.good { background: rgba(50, 191, 181, 0.24); color: #8af0e4; }
+.mp-tag.warn { background: rgba(242, 187, 74, 0.24); color: #ffd985; }
+.mp-tag.bad { background: rgba(232, 92, 92, 0.28); color: #ffadad; }
+.mp-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: #d7eae8;
+  white-space: nowrap;
+}
+.mp-line b {
+  font-family: Consolas, "Cascadia Mono", "Microsoft YaHei UI", sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffffff;
+}
+.mp-sub {
+  margin-top: 2px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: #9ab9b7;
+  white-space: nowrap;
+}
+.mp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #9ab9b7;
+}
+.mp-dot.good { background: #5ce0cf; }
+.mp-dot.warn { background: #ffd26f; }
+.mp-dot.bad { background: #ff8a8a; }
+
+/* Billing Pace Legend (Settings -> 费用) */
+.pace-legend {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: #f5faf9;
+  border: 1px solid #e6f0ee;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px 8px;
+  font-size: 10.5px;
+  color: var(--text-sub);
+}
+.pace-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.pl-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.pl-dot.normal { background: var(--text-main); }
+.pl-dot.warn { background: var(--warn-fg); }
+.pl-dot.bad { background: var(--bad-fg); }
+.pl-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--bad-bg);
+  border: 1px solid #f0b6b6;
+  color: var(--bad-fg);
+  font-style: normal;
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1;
+  flex-shrink: 0;
 }
 
 .metric-label {

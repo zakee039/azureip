@@ -1021,15 +1021,16 @@ async fn refresh_billing(app: AppHandle, state: State<'_, AppState>) -> Result<B
     let app_clone = app.clone();
 
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let (cfg, logged_in, sub_fallback) = {
+        let (cfg, logged_in, sub_fallback, prev_billing) = {
             let g = inner.lock().map_err(|_| "状态锁异常")?;
             (
                 g.config.clone(),
                 g.az_account.logged_in,
                 g.az_account.subscription_id.clone(),
+                g.billing.clone(),
             )
         };
-        let snap = azure::fetch_billing_and_traffic(&cfg, logged_in, &sub_fallback);
+        let snap = azure::fetch_billing_and_traffic(&cfg, logged_in, &sub_fallback, Some(&prev_billing));
         config::save_billing_cache(&snap);
         if let Ok(mut g) = inner.lock() {
             g.billing = snap.clone();
@@ -1157,7 +1158,8 @@ fn save_settings(
         config::save_config(&g.config)?;
         g.clash = clash::inspect_clash_status(&g.config.clash);
         let bcfg = g.config.billing.clone();
-        config::apply_billing_config_defaults(&mut g.billing, &bcfg);
+        let loc = g.config.azure_target.location.clone();
+        config::apply_billing_config_defaults(&mut g.billing, &bcfg, &loc);
         config::save_billing_cache(&g.billing);
     }
     push_log(&state.inner, "INFO", "已保存配置");
@@ -1642,7 +1644,7 @@ pub fn run() {
             clash_init = clash::inspect_clash_status(&cfg.clash);
         }
     }
-    let billing_init = config::load_billing_cache(&cfg.billing);
+    let billing_init = config::load_billing_cache(&cfg.billing, &cfg.azure_target.location);
     let history_init = config::load_history();
     let today = Local::now().format("%Y-%m-%d").to_string();
     let swaps_today = history_init
@@ -1854,12 +1856,13 @@ pub fn run() {
 
                 // Periodic traffic & billing sync honoring configurable refresh_interval_hours (1H/4H/12H/1D/3D)
                 loop {
-                    let (cfg_snap, logged_in, sub_fb, last_epoch) = match inner_boot.lock() {
+                    let (cfg_snap, logged_in, sub_fb, last_epoch, prev_billing) = match inner_boot.lock() {
                         Ok(g) => (
                             g.config.clone(),
                             g.az_account.logged_in,
                             g.az_account.subscription_id.clone(),
                             g.billing.updated_epoch,
+                            g.billing.clone(),
                         ),
                         Err(_) => break,
                     };
@@ -1874,7 +1877,12 @@ pub fn run() {
                             .is_ok()
                     {
                         emit_state_changed(&app_boot);
-                        let b = azure::fetch_billing_and_traffic(&cfg_snap, logged_in, &sub_fb);
+                        let b = azure::fetch_billing_and_traffic(
+                            &cfg_snap,
+                            logged_in,
+                            &sub_fb,
+                            Some(&prev_billing),
+                        );
                         config::save_billing_cache(&b);
                         if let Ok(mut g) = inner_boot.lock() {
                             g.billing = b.clone();
