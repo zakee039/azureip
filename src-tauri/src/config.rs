@@ -142,6 +142,8 @@ pub struct AppConfig {
     pub swap_strategy: String, // "delete_first" | "create_first"
     pub retry_if_same_ip: bool,
     pub watchdog_interval_min: u32, // 0, 1, 2, 5, 10, 30
+    pub auto_rotate_hours: u32,     // 0 (off), 4, 12, 24, 72, 168 (unconditional scheduled IP rotation)
+    pub last_rotate_epoch: i64,     // unix timestamp of last swap / timer anchor for scheduled rotation
     pub retry_count: u32,
     pub retry_delay_sec: u64,
     pub cooldown_min: u32,
@@ -165,6 +167,8 @@ impl Default for AppConfig {
             swap_strategy: "delete_first".into(),
             retry_if_same_ip: true,
             watchdog_interval_min: 0,
+            auto_rotate_hours: 0,
+            last_rotate_epoch: 0,
             retry_count: 2,
             retry_delay_sec: 10,
             cooldown_min: 5,

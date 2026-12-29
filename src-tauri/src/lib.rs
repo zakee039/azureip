@@ -1,6 +1,7 @@
 mod azure;
 mod clash;
 mod config;
+mod updater;
 
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ use azure::{
 };
 use clash::{ClashStatusInfo, ClashSyncResult, ProbeResult};
 use config::{AppConfig, AzureTargetConfig, BillingConfig, BillingSnapshot, ClashSyncConfig, SwapHistoryItem};
+use updater::UpdateCheckResult;
 
 const MAX_LOGS: usize = 200;
 
@@ -37,6 +39,8 @@ pub struct WatchdogStatus {
     pub max_swaps_per_day: u32,
     pub total_swaps: u32,
     pub consecutive_swap_failures: u32,
+    pub auto_rotate_hours: u32,
+    pub next_rotate_epoch: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +87,7 @@ struct SharedState {
 
 struct AppState {
     inner: Arc<Mutex<SharedState>>,
+    allow_exit: Arc<AtomicBool>,
     swapping: Arc<AtomicBool>,
     installing_az: Arc<AtomicBool>,
     refreshing_billing: Arc<AtomicBool>,
@@ -120,6 +125,12 @@ fn build_watchdog_status(g: &SharedState) -> WatchdogStatus {
         0
     };
 
+    let next_rotate_epoch = if g.config.auto_rotate_hours > 0 && g.config.last_rotate_epoch > 0 {
+        g.config.last_rotate_epoch + (g.config.auto_rotate_hours as i64) * 3600
+    } else {
+        0
+    };
+
     WatchdogStatus {
         interval_min: g.config.watchdog_interval_min,
         state: g.watchdog_state.clone(),
@@ -130,6 +141,8 @@ fn build_watchdog_status(g: &SharedState) -> WatchdogStatus {
         max_swaps_per_day: g.config.max_swaps_per_day,
         total_swaps: g.total_swaps,
         consecutive_swap_failures: g.consecutive_swap_failures,
+        auto_rotate_hours: g.config.auto_rotate_hours,
+        next_rotate_epoch,
     }
 }
 
@@ -244,9 +257,10 @@ fn execute_full_swap(
         Ok(outcome) => {
             push_log(inner, "INFO", &outcome.message);
 
-            // Persist updated target metadata (new pip_name & last_known_ip) immediately
+            // Persist updated target metadata (new pip_name & last_known_ip) & reset scheduled rotation anchor
             let mut updated_cfg = cfg_snapshot.clone();
             updated_cfg.azure_target = outcome.updated_target.clone();
+            updated_cfg.last_rotate_epoch = Utc::now().timestamp();
             let _ = config::save_config(&updated_cfg);
 
             // Sync Clash Verge
@@ -552,6 +566,37 @@ fn set_watchdog_interval(
             format!("自动更换守护已设为每 {} 分钟检测 Google 204", minutes)
         },
     );
+    emit_state_changed(&app);
+    Ok(wd)
+}
+
+#[tauri::command]
+fn set_auto_rotate_hours(
+    hours: u32,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WatchdogStatus, String> {
+    let valid_hours = match hours {
+        0 | 4 | 12 | 24 | 72 | 168 => hours,
+        _ => 0,
+    };
+    let mut g = state.inner.lock().map_err(|_| "状态锁异常")?;
+    g.config.auto_rotate_hours = valid_hours;
+    if valid_hours > 0 && g.config.last_rotate_epoch <= 0 {
+        g.config.last_rotate_epoch = Utc::now().timestamp();
+    }
+    let _ = config::save_config(&g.config);
+    let wd = build_watchdog_status(&g);
+    drop(g);
+
+    let msg = if valid_hours == 0 {
+        "已关闭定时轮换 IP".to_string()
+    } else if valid_hours >= 24 {
+        format!("定时轮换 IP 已设为每 {} 天自动更换（无论通不通）", valid_hours / 24)
+    } else {
+        format!("定时轮换 IP 已设为每 {} 小时自动更换（无论通不通）", valid_hours)
+    };
+    push_log(&state.inner, "INFO", &msg);
     emit_state_changed(&app);
     Ok(wd)
 }
@@ -1121,6 +1166,27 @@ fn save_settings(
 }
 
 #[tauri::command]
+async fn test_proxy_port(state: State<'_, AppState>) -> Result<ProbeResult, String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cfg = {
+            let g = inner.lock().map_err(|_| "状态锁异常")?;
+            g.config.clone()
+        };
+        cfg.probe_mode = "proxy_port".into();
+        let res = clash::probe_google_connectivity(&cfg, false);
+        push_log(
+            &inner,
+            if res.ok { "INFO" } else { "WARN" },
+            &format!("代理端口测通 ({}): {}", cfg.probe_proxy_url, res.message),
+        );
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("代理端口检测异常: {}", e))?
+}
+
+#[tauri::command]
 async fn test_direct_proxy(state: State<'_, AppState>) -> Result<String, String> {
     let inner = state.inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1188,6 +1254,87 @@ fn clear_logs(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn check_guard_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (proxy_port, direct_proxy) = {
+            let g = inner.lock().map_err(|_| "状态锁异常")?;
+            (
+                g.config.probe_proxy_url.clone(),
+                g.config.azure_direct_proxy.clone(),
+            )
+        };
+        let res = updater::check_guard_updates(&proxy_port, &direct_proxy)?;
+        push_log(&inner, "INFO", &format!("检查 Guard 更新: {}", res.message));
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("检查更新任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn check_az_cli_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (proxy_port, direct_proxy, installed, version) = {
+            let g = inner.lock().map_err(|_| "状态锁异常")?;
+            (
+                g.config.probe_proxy_url.clone(),
+                g.config.azure_direct_proxy.clone(),
+                g.az_cli.installed,
+                g.az_cli.version.clone(),
+            )
+        };
+        let res = updater::check_az_cli_updates(installed, &version, &proxy_port, &direct_proxy)?;
+        push_log(&inner, "INFO", &format!("检查 Azure CLI 更新: {}", res.message));
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("检查 Azure CLI 更新任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn run_guard_update(
+    download_url: String,
+    sha256_url: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let inner = state.inner.clone();
+    let allow_exit = state.allow_exit.clone();
+    let msg = tauri::async_runtime::spawn_blocking(move || {
+        let (proxy_port, direct_proxy) = {
+            let g = inner.lock().map_err(|_| "状态锁异常")?;
+            (
+                g.config.probe_proxy_url.clone(),
+                g.config.azure_direct_proxy.clone(),
+            )
+        };
+        push_log(&inner, "INFO", "开始下载并校验 AzureIP Guard 新版本...");
+        let m = updater::download_and_prepare_guard_update(
+            &download_url,
+            &sha256_url,
+            &proxy_port,
+            &direct_proxy,
+        )?;
+        push_log(&inner, "INFO", &m);
+        Ok::<String, String>(m)
+    })
+    .await
+    .map_err(|e| format!("更新任务异常: {}", e))??;
+
+    // Allow clean exit after returning message to WebView so the detached updater swaps & relaunches
+    let app_clone = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        allow_exit.store(true, Ordering::SeqCst);
+        app_clone.exit(0);
+    });
+
+    Ok(msg)
+}
+
+#[tauri::command]
 fn get_history() -> Result<Vec<SwapHistoryItem>, String> {
     Ok(config::load_history())
 }
@@ -1206,9 +1353,88 @@ fn spawn_watchdog_thread(
     inner: Arc<Mutex<SharedState>>,
     swapping: Arc<AtomicBool>,
 ) {
+    let mut next_schedule_retry_at: Option<Instant> = None;
+
     thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(1));
 
+        // 1. Check unconditional scheduled IP rotation (4H / 12H / 1D / 3D / 7D)
+        let mut cap_warn_msg: Option<String> = None;
+        let scheduled_due_cfg: Option<AppConfig> = {
+            let mut g = match inner.lock() {
+                Ok(g) => g,
+                Err(_) => continue,
+            };
+            sync_today_counter(&mut g);
+            let retry_ok = next_schedule_retry_at
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if retry_ok
+                && !swapping.load(Ordering::SeqCst)
+                && g.config.auto_rotate_hours > 0
+                && g.config.azure_target.is_configured()
+                && g.az_account.logged_in
+            {
+                let interval_secs = (g.config.auto_rotate_hours as i64) * 3600;
+                let now_epoch = Utc::now().timestamp();
+                if g.config.last_rotate_epoch <= 0 {
+                    g.config.last_rotate_epoch = now_epoch;
+                    let _ = config::save_config(&g.config);
+                    None
+                } else if now_epoch - g.config.last_rotate_epoch >= interval_secs {
+                    if g.swaps_today >= g.config.max_swaps_per_day {
+                        cap_warn_msg = Some(format!(
+                            "定时轮换 IP 到点，但今日已达换 IP 上限（{} 次），顺延至明日或调整上限",
+                            g.config.max_swaps_per_day
+                        ));
+                        next_schedule_retry_at = Some(Instant::now() + Duration::from_secs(30 * 60));
+                        None
+                    } else {
+                        Some(g.config.clone())
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(msg) = cap_warn_msg {
+            push_log(&inner, "WARN", &msg);
+        }
+
+        if let Some(scfg) = scheduled_due_cfg {
+            // Check domestic direct baseline before calling Azure API to avoid failing while campus network is offline
+            if scfg.baseline_check_enabled {
+                let (base_ok, _ms, base_msg) = clash::probe_baseline(&scfg);
+                if !base_ok {
+                    push_log(
+                        &inner,
+                        "WARN",
+                        &format!("定时轮换 IP 到点但校园网直连不可达（{}），5 分钟后重试", base_msg),
+                    );
+                    next_schedule_retry_at = Some(Instant::now() + Duration::from_secs(5 * 60));
+                    continue;
+                }
+            }
+            push_log(
+                &inner,
+                "INFO",
+                &format!(
+                    "触发定时自动换 IP（周期 {}H，无论当前通不通），开始执行...",
+                    scfg.auto_rotate_hours
+                ),
+            );
+            next_schedule_retry_at = None;
+            let res = execute_full_swap(&app, &inner, &swapping, "schedule", false);
+            if res.is_err() {
+                // Avoid hammering Azure API every second on transient error; retry in 10 min
+                next_schedule_retry_at = Some(Instant::now() + Duration::from_secs(10 * 60));
+            }
+            continue;
+        }
+
+        // 2. Check fault-triggered connectivity watchdog
         let should_check = {
             let mut g = match inner.lock() {
                 Ok(g) => g,
@@ -1484,6 +1710,7 @@ pub fn run() {
         }))
         .manage(AppState {
             inner: shared,
+            allow_exit,
             swapping,
             installing_az,
             refreshing_billing,
@@ -1495,6 +1722,7 @@ pub fn run() {
             manual_swap_ip,
             manual_sync_clash,
             set_watchdog_interval,
+            set_auto_rotate_hours,
             reset_watchdog_circuit,
             install_az_cli,
             az_login_browser,
@@ -1511,6 +1739,7 @@ pub fn run() {
             refresh_billing,
             set_billing_refresh_interval,
             save_settings,
+            test_proxy_port,
             test_direct_proxy,
             toggle_autostart,
             create_desktop_shortcut,
@@ -1518,6 +1747,9 @@ pub fn run() {
             open_external_url,
             get_logs,
             clear_logs,
+            check_guard_updates,
+            check_az_cli_updates,
+            run_guard_update,
             get_history,
             clear_history,
         ])

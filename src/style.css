@@ -159,10 +159,10 @@ input, select { user-select: text; }
 .home-body {
   flex: 1;
   min-height: 0;
-  padding: 2px 18px 10px;
+  padding: 2px 18px 6px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   overflow: hidden;
 }
 
@@ -547,6 +547,66 @@ input, select { user-select: text; }
   box-shadow: 0 0 0 3px rgba(50, 191, 181, 0.22);
 }
 
+/* Compact 4-Step Setup Guide Bar (fits inside 412x620) */
+.guide-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+.guide-step {
+  flex: 1;
+  min-width: 0;
+  height: 25px;
+  padding: 0 5px;
+  border-radius: 7px;
+  border: 1px solid var(--border-card);
+  background: #ffffff;
+  color: var(--text-sub);
+  font-size: 10.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+.guide-step:hover {
+  border-color: var(--accent-mint);
+  color: var(--accent);
+  background: #f1faf9;
+}
+.guide-step.done {
+  background: var(--good-bg);
+  border-color: #bce6d6;
+  color: var(--good-fg);
+}
+.guide-step.done:hover {
+  background: #d8f1e6;
+  border-color: #9adbc3;
+  color: var(--good-fg);
+}
+.guide-step .g-ico {
+  font-size: 10px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.guide-arrow {
+  font-size: 11px;
+  font-weight: 700;
+  color: #b7c8c9;
+  flex-shrink: 0;
+  line-height: 1;
+  user-select: none;
+}
+.guide-arrow.done {
+  color: #62be9d;
+}
+
 /* Footer */
 .app-footer {
   height: 41px;
@@ -615,6 +675,9 @@ input, select { user-select: text; }
 }
 .ver-line.bridge { color: var(--accent); font-weight: 600; }
 .ver-line.core { color: var(--text-muted); font-weight: 500; }
+
+.ver-btn { text-align: right; }
+.ver-btn:hover .ver-line.core { color: var(--accent); }
 
 .icon-btn {
   width: 26px;
@@ -1022,4 +1085,74 @@ input, select { user-select: text; }
 }
 .inline-status.bad {
   color: var(--bad-fg);
+}
+
+/* Version & Update Rows (aligned with agentdock-launcher) */
+.upd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 0;
+}
+.upd-row + .upd-row {
+  border-top: 1px dashed #e5efec;
+}
+.upd-row:first-of-type { padding-top: 0; }
+.upd-row:last-of-type { padding-bottom: 0; }
+.upd-info {
+  min-width: 0;
+  flex: 1;
+}
+.upd-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.upd-top b {
+  font-size: 12px;
+  color: var(--text-main);
+}
+.upd-status {
+  display: block;
+  margin-top: 3px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.upd-status.accent { color: var(--accent); font-weight: 600; }
+.upd-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.update-modal-ver {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.update-modal-ver .arrow {
+  color: var(--text-muted);
+  font-weight: 700;
+}
+.release-notes {
+  max-height: 150px;
+  overflow: auto;
+  margin: 0 0 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-card);
+  background: #f6faf9;
+  font-family: Consolas, "Microsoft YaHei UI", sans-serif;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-sub);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
 }

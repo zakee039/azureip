@@ -879,7 +879,7 @@ where
 {
     let target = &cfg.azure_target;
     if !target.is_configured() {
-        return Err("尚未选择 Azure 目标虚拟机，请先在「服务器目标」页选择 VM".into());
+        return Err("尚未选择 Azure 目标虚拟机，请先在「CLI」页绑定 VM".into());
     }
     let proxy = cfg.azure_direct_proxy.trim();
 
@@ -964,7 +964,7 @@ where
                     log_step("INFO", &format!("旧公网 IP ({}) 已彻底删除", old_pip_name));
                 }
                 Err(e) => {
-                    log_step("WARN", &format!("删除旧公网 IP 失败（请稍后在「服务器目标」清理）: {}", e));
+                    log_step("WARN", &format!("删除旧公网 IP 失败（请稍后在「CLI」页清理）: {}", e));
                 }
             }
         } else {

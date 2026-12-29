@@ -1,0 +1,89 @@
+# 变更与审计日志 (CHANGELOG)
+
+本文件记录 **AzureIP Guard** 每一轮的架构调整、功能变更、问题修复、涉及文件与验收状态，便于后续版本审计与回溯。
+
+---
+
+## [v0.1.1] - 2026-12-29（模块重构、定时无条件轮换 IP 与首页指引）
+
+### 1. 版本与范围
+- 版本号由 `0.1.0` 升级至 `0.1.1`（同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`）。
+- 窗口尺寸保持 `412×620` 不变，本次仅本地编译安装包与绿色版，暂不推送 GitHub。
+
+### 2. 模块结构重构（6 个配置标签页）
+旧结构：`CLI | VM | 费用 | 守护 | Clash | 历史`  
+新结构：**`CLI | 连通 | 守护 | 费用 | Clash | 历史`**
+
+- **`CLI`（合并原 CLI + VM）**
+  - 收拢「Azure CLI 运行环境（安装/升级 MSI、检测）」「账号授权与订阅（浏览器/设备码登录、租户 ID、切订阅）」「绑定的 Azure 虚拟机（VM 扫描绑定、网络详情）」「闲置公网 IP 清理」。
+  - 原 CLI 下的「Azure 直连通道」迁移至 `连通`；原 VM 下的「换 IP 策略」迁移至 `守护`。
+- **`连通`（新增连通性模块，分两大板块）**
+  - **板块一：代理端口与连通性探测**：探测方式切换（`Clash 节点延迟 API` / `经本地代理端口直测`）、本地代理端口配置（默认 `http://127.0.0.1:7888`）与独立 `测通` 按钮及内联结果展示、连通性测试 URL（`generate_204`）与超时。
+  - **板块二：直连端口与校园网基线**：Azure 直连端口配置（默认 `http://127.0.0.1:7889`）与 `测通` 按钮、校园网直连基线自检开关与基线 URL、异常复检次数与复检间隔。
+- **`守护`（收拢所有自动换 IP 与策略配置）**
+  - **自动换 IP 守护（断网触发）**：与首页 6 段滑块（`关 / 1分 / 2分 / 5分 / 10分 / 30分`）实时双向同步，含换后冷却与每日换 IP 上限设置。
+  - **自动换 IP（定时轮换 · 无论通不通）**：新增 6 段滑块 **`关闭 / 4H / 12H / 1D / 3D / 7D`**；持久化上次换 IP 时间戳 `last_rotate_epoch`（任意手动/断网守护/定时换 IP 成功后自动重置计时起点），跨重启续算周期；到点后先校验校园网直连基线与每日上限，畅通即无条件轮换 IP 并热重载 Clash；历史记录标记为 `定时轮换`。
+  - **换 IP 策略**：保留「先删后建（学生订阅推荐，立刻释放旧 IP）」「先建后删」与「撞到相同 IP 自动重试一次」。
+- **首页 4 步状态指引条（不改变 `412×620` 窗口大小）**
+  - 在「Azure 状态 / 开机自启」下方新增紧凑单行指引：`Azure登录 › 绑定VM › 设置守护 › Clash节点`。
+  - 每一项均可点击直达对应模块（`Azure登录` / `绑定VM` 自动平滑滚动定位到 `CLI` 对应卡片），满足完成条件自动置绿并显示 `✓`：
+    - `Azure登录`：CLI 已安装且账号已授权；
+    - `绑定VM`：已绑定目标资源组与虚拟机；
+    - `设置守护`：已开启断网自动守护或定时轮换任一项；
+    - `Clash节点`：Clash Verge 目录有效、Mihomo 内核在线且已识别到目标节点当前 IP。
+- **双更新模块（对齐 `agentdock-launcher`）**
+  - 首页与设置页统一底部版本号栈（点击跳转「历史」页「版本与更新」卡片）与右侧双更新按钮（点击并行检查 **AzureIP Guard 本体** `zakee039/azureip` 与 **Azure CLI** `Azure/azure-cli` 最新 Release）。
+  - 网络请求优先经配置的代理端口，失败自动回退直连端口/系统直连。
+  - 发现 Guard 新版本自动弹出发布说明确认框；执行更新时下载新版 `azureip-guard.exe`、校验 PE 头与 `SHA256SUMS.txt` 中对应 `azureip-guard.exe` 的精确哈希，并通过隐藏 PowerShell 脚本原子替换当前程序并自动重启（失败自动回滚）。
+  - 发现 Azure CLI 新版本支持一键下载安装官方最新 64 位 MSI。
+
+### 3. 涉及文件
+- `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`（版本号 `0.1.1`）
+- `src-tauri/src/config.rs`（新增 `auto_rotate_hours`、`last_rotate_epoch` 持久化字段）
+- `src-tauri/src/updater.rs`（新增双检查更新、`SHA256SUMS.txt` 按文件名精确校验与自替换重启引擎）
+- `src-tauri/src/lib.rs`（新增 `set_auto_rotate_hours`、`test_proxy_port`、`check_guard_updates`、`check_az_cli_updates`、`run_guard_update` 命令；看门狗集成定时无条件轮换调度与每日上限/校园网基线保护）
+- `src-tauri/src/azure.rs`（同步错误提示里的标签页名称为 `CLI`）
+- `src/main.ts`、`src/style.css`（6 标签重构、首页 4 步指引条、底部统一双更新入口、「版本与更新」卡片与更新确认弹窗）
+
+### 4. 本地构建与验收
+- TypeScript 检查与前端打包（`tsc --noEmit && vite build`）通过；
+- Rust 单元测试（`cargo test --offline`）4/4 通过，实网双检查更新测试（`zakee039/azureip` 与 `Azure/azure-cli`）通过；
+- 本地产物生成：`azureip-guard.exe` 与 `AzureIP Guard_0.1.1_x64-setup.exe`（2.99 MiB），发布至 GitHub Release `v0.1.1`。
+
+---
+
+## [v0.1.0] - 2026-12-29（首发与发布前迭代记录）
+
+以下按执行轮次归档首发 `v0.1.0` 的全部开发、修复与发布记录（对应 Git 提交 `59c8d5f91c3daf02e333db2f682fbecb3a2ff02f`）：
+
+### 第 1 轮：初始架构与核心链路搭建
+- 参照 `agentdock-launcher` 建立 Tauri 2 + Rust + TypeScript 单文件便携启动器（`412×620`、关闭窗口销毁 WebView 低内存后台托盘、`--background` 开机自启、单实例锁）。
+- 实现 Azure CLI 路径自动检测、官方 64 位 MSI 下载安装、浏览器/设备码登录、订阅与 VM 自动扫描、学生订阅「先删后建」换 IP（解绑 $\to$ 立即删除旧公网 IP $\to$ 按原区域/SKU/可用区创建并绑定新 IP）与孤儿 IP 清理。
+- 适配本地 Clash Verge Rev（服务模式 + TUN）：
+  - 发现服务模式命名管道 `verge-mihomo-production-*`，直接调用 `/proxies/{node}/delay` 测 Google `generate_204`；
+  - 解决服务模式 `SAFE_PATHS` 限制，改用 `PUT /configs?force=true` 的 `payload` 内存直载模式实现免提权热重载；
+  - 原地更新 YAML 节点 `server:` 字段（不留 `.bak` 备份），热重载后仅选择性关闭该节点的旧连接；
+  - 所有 `az` 命令与国内基线检查走本地 Clash `DIRECT` 端口（`127.0.0.1:7889`）避免 TUN 死锁。
+
+### 第 2 轮：Azure CLI 2.94.1 登录兼容与日志落盘
+- 修复浏览器登录受 Windows WAM 绑死本机账号的问题：禁用 `AZURE_CORE_ENABLE_BROKER_ON_WINDOWS` 与 `AZURE_CORE_LOGIN_EXPERIENCE_V2`，支持可选填写租户 ID / 目录域名（`--tenant`）。
+- 修复 Azure CLI 2.94.1 设备码 URL 变更为 `https://login.microsoft.com/device` 导致的未弹窗问题，新增取消登录强制回收子进程。
+- 对齐官方 `az.cmd` 调用参数（`-IBm azure.cli`、`AZ_INSTALLER=MSI`、`PYTHONUNBUFFERED=1`），并将运行日志持久化写入 `%LOCALAPPDATA%\AzureIPGuard\runtime.log`。
+
+### 第 3 轮：4 列流量/费用/余额/到期日卡片与紧凑布局还原
+- 新增主界面 4 列卡片（流量 / 本月使用 / 余额 / 到期日）与「费用」配置页：
+  - 通过 Azure Monitor `Network Out Total` 实时拉取本周期出站流量并对比每月免费 `100G`；
+  - 依次探测 `CostManagement/query`、`Consumption/usageDetails` 拉取本月消费；
+  - 修正余额接口：移除对 `Education/grants` 中 `offerCap`（总赠费 `$100`）的误读，改为通过 `Microsoft.Consumption/credits/balanceSummary` 读取微软官方实时剩余余额（`estimatedBalanceInBillingCurrency`）与官方当月汇率，并从 `grants`/`lots` 读取到期日。
+- 恢复紧凑窗口尺寸为 `412×620`（微调卡片内边距与间距，保持零滚动条）。
+- 新增设置页全局悬浮提示条 `.global-toast`、按钮内联状态提示，以及全局 `render()` 滚动位置/未保存输入/输入框焦点保持（杜绝点击页面底部按钮跳回顶部）。
+
+### 第 4 轮：原生币种直显、更新周期与主页快捷刷新
+- 移除手动「显示币种」与「手动汇率」配置，直接展示 Azure 接口返回的原生币种，本地固定月费（USD，默认 `$3.65`）自动按微软官方汇率折算。
+- 新增流量/费用自动更新周期分段选择（`1H / 4H / 12H / 1D / 3D`），后台检查线程改为每 10 分钟检查一次是否到期（跨重启按 `updated_epoch` 续算）。
+- 主页 4 列卡片右上角新增独立刷新小圆圈按钮，点击不跳转设置页、刷新期间持续旋转。
+
+### 第 5 轮：隐私脱敏、Windows NSIS 安装包构建与 GitHub 发布
+- 清理源码与单测中残留的个人示例标识，改为首次启动自动识别 Clash 活跃配置中的 Azure 节点。
+- 配置当前用户免提权 NSIS 安装包，构建 `AzureIP Guard_0.1.0_x64-setup.exe` 与便携版 `azureip-guard.exe`，生成 `SHA256SUMS.txt`。
+- 新增 `.github/workflows/release.yml`，推送 `main` 与 `v0.1.0` Release 至 `https://github.com/zakee039/azureip` 并完成远端核验。
