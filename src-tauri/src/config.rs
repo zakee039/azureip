@@ -55,6 +55,10 @@ impl AzureTargetConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClashSyncConfig {
@@ -62,6 +66,8 @@ pub struct ClashSyncConfig {
     pub verge_dir: String,
     pub node_name: String,
     pub sync_extra_profiles: bool,
+    #[serde(default = "default_true")]
+    pub sync_same_ip_nodes: bool,
     pub reload_via_pipe: bool,
     pub close_stale_connections: bool,
     pub http_controller_url: String,
@@ -75,6 +81,7 @@ impl Default for ClashSyncConfig {
             verge_dir: default_clash_verge_dir(),
             node_name: String::new(),
             sync_extra_profiles: true,
+            sync_same_ip_nodes: true,
             reload_via_pipe: true,
             close_stale_connections: true,
             http_controller_url: String::new(),

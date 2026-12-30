@@ -22,7 +22,7 @@ use azure::{
     AzureAccountInfo, AzureCliInfo, AzureSubscriptionItem, AzureVmItem, OrphanPipItem,
     VmNetworkInfo,
 };
-use clash::{ClashStatusInfo, ClashSyncResult, DirectPortOutcome, ProbeResult};
+use clash::{ClashStatusInfo, ClashSyncResult, DirectPortOutcome, NodeMatchOutcome, ProbeResult};
 use config::{AppConfig, AzureTargetConfig, BillingConfig, BillingSnapshot, ClashSyncConfig, SwapHistoryItem};
 use updater::UpdateCheckResult;
 
@@ -169,13 +169,31 @@ fn build_snapshot(state: &AppState) -> Result<DashboardSnapshot, String> {
     })
 }
 
-fn compute_idle_watchdog_state(cfg: &AppConfig, logged_in: bool) -> String {
+fn compute_idle_watchdog_state(
+    cfg: &AppConfig,
+    logged_in: bool,
+    clash: &ClashStatusInfo,
+) -> String {
     if cfg.watchdog_interval_min == 0 {
         "off".into()
     } else if !cfg.azure_target.is_configured() || !logged_in {
         "unconfigured".into()
+    } else if cfg.probe_mode != "proxy_port"
+        && (cfg.clash.node_name.trim().is_empty() || !clash.matched_node_in_active)
+    {
+        "unconfigured_clash".into()
+    } else if cfg.probe_mode == "proxy_port" && cfg.probe_proxy_url.trim().is_empty() {
+        "unconfigured_clash".into()
     } else {
         "running".into()
+    }
+}
+
+fn is_watchdog_probe_ready(cfg: &AppConfig, clash: &ClashStatusInfo) -> bool {
+    if cfg.probe_mode == "proxy_port" {
+        !cfg.probe_proxy_url.trim().is_empty()
+    } else {
+        !cfg.clash.node_name.trim().is_empty() && clash.matched_node_in_active
     }
 }
 
@@ -233,30 +251,17 @@ fn ensure_direct_proxy_ready(app: &AppHandle, inner: &Arc<Mutex<SharedState>>) -
         Err(_) => return String::new(),
     };
 
-    // Populate probe_proxy_url from Clash mixed-port on fresh installs when left empty
-    if cfg.probe_proxy_url.trim().is_empty() {
-        let st = clash::inspect_clash_status(&cfg.clash);
-        if let Some(mp) = st.detected_mixed_port {
-            let proxy = format!("http://127.0.0.1:{}", mp);
-            if let Ok(mut g) = inner.lock() {
-                if g.config.probe_proxy_url.trim().is_empty() {
-                    g.config.probe_proxy_url = proxy;
-                    let _ = config::save_config(&g.config);
-                }
-            }
-        }
-    }
-
     let current = cfg.azure_direct_proxy.trim().to_string();
     if !current.is_empty() && clash::is_proxy_reachable(&current) {
         return current;
     }
 
-    let status = clash::inspect_clash_status(&cfg.clash);
+    let status = clash::inspect_clash_status_for_vm(&cfg.clash, &cfg.azure_target.last_known_ip);
     if status.verge_found && status.mihomo_running {
         match clash::ensure_direct_listener(&cfg.clash) {
             Ok(out) => {
-                let refreshed = clash::inspect_clash_status(&cfg.clash);
+                let refreshed =
+                    clash::inspect_clash_status_for_vm(&cfg.clash, &cfg.azure_target.last_known_ip);
                 if let Ok(mut g) = inner.lock() {
                     g.config.azure_direct_proxy = out.proxy_url.clone();
                     let _ = config::save_config(&g.config);
@@ -282,6 +287,80 @@ fn ensure_direct_proxy_ready(app: &AppHandle, inner: &Arc<Mutex<SharedState>>) -
         return String::new();
     }
     current
+}
+
+/// Ensure a dedicated Clash probe listener pinned to the matched Azure node when appropriate:
+/// - Only runs when `clash.node_name` is confirmed present in the active Clash config and Mihomo is online.
+/// - Preserves any existing user-customized reachable non-mixed proxy port unless `force` is true.
+/// - Automatically injects/updates when `probe_proxy_url` is empty, unreachable, points to generic `mixed-port`,
+///   or when `azureip-guard-probe` already exists pointing to an older node name.
+fn ensure_node_probe_proxy_if_needed(
+    app: &AppHandle,
+    inner: &Arc<Mutex<SharedState>>,
+    force: bool,
+) -> Option<DirectPortOutcome> {
+    let cfg = match inner.lock() {
+        Ok(g) => g.config.clone(),
+        Err(_) => return None,
+    };
+    let status = clash::inspect_clash_status_for_vm(&cfg.clash, &cfg.azure_target.last_known_ip);
+    if !status.verge_found || !status.mihomo_running || !status.matched_node_in_active {
+        return None;
+    }
+
+    let cur_probe = cfg.probe_proxy_url.trim().to_string();
+    let generic_mixed = status
+        .detected_mixed_port
+        .map(|mp| format!("http://127.0.0.1:{}", mp))
+        .unwrap_or_default();
+    let cur_is_generic = !generic_mixed.is_empty() && cur_probe == generic_mixed;
+    let cur_reachable = !cur_probe.is_empty() && clash::is_proxy_reachable(&cur_probe);
+
+    // Check whether a managed `azureip-guard-probe` already exists pointing to a stale node
+    let stale_managed = {
+        let rt_path = std::path::PathBuf::from(&cfg.clash.verge_dir).join("clash-verge.yaml");
+        std::fs::read_to_string(&rt_path)
+            .ok()
+            .and_then(|c| {
+                clash::detect_listener_port_for_proxy(
+                    &c,
+                    cfg.clash.node_name.trim(),
+                    Some("azureip-guard-probe"),
+                )
+            })
+            .map(|(_, name, pr)| name == "azureip-guard-probe" && pr != cfg.clash.node_name.trim())
+            .unwrap_or(false)
+    };
+
+    let should_inject = force || cur_probe.is_empty() || !cur_reachable || cur_is_generic || stale_managed;
+    if !should_inject {
+        return None;
+    }
+
+    match clash::ensure_node_probe_listener(&cfg.clash) {
+        Ok(out) => {
+            let refreshed =
+                clash::inspect_clash_status_for_vm(&cfg.clash, &cfg.azure_target.last_known_ip);
+            if let Ok(mut g) = inner.lock() {
+                if force || cur_probe.is_empty() || !cur_reachable || cur_is_generic {
+                    g.config.probe_proxy_url = out.proxy_url.clone();
+                    let _ = config::save_config(&g.config);
+                }
+                g.clash = refreshed;
+                if g.watchdog_state == "unconfigured_clash" || g.watchdog_state == "unconfigured" {
+                    g.watchdog_state =
+                        compute_idle_watchdog_state(&g.config, g.az_account.logged_in, &g.clash);
+                }
+            }
+            push_log(inner, "INFO", &out.message);
+            emit_state_changed(app);
+            Some(out)
+        }
+        Err(e) => {
+            push_log(inner, "WARN", &format!("节点专用判定端口配置未完成: {}", e));
+            None
+        }
+    }
 }
 
 fn execute_full_swap(
@@ -328,25 +407,41 @@ fn execute_full_swap(
             updated_cfg.last_rotate_epoch = Utc::now().timestamp();
             let _ = config::save_config(&updated_cfg);
 
-            // Sync Clash Verge
+            // Sync Clash Verge (primary node + optional same-IP sibling nodes)
             let mut clash_synced = false;
             let mut sync_detail = String::new();
-            if updated_cfg.clash.enabled {
+            let can_sync_clash = updated_cfg.clash.enabled
+                && (!updated_cfg.clash.node_name.trim().is_empty()
+                    || (updated_cfg.clash.sync_same_ip_nodes
+                        && clash::is_valid_public_ipv4(&outcome.old_ip)));
+            if can_sync_clash {
                 push_log(
                     inner,
                     "INFO",
                     &format!(
                         "正在同步 Clash 节点 {} -> {} 并触发热重载...",
-                        updated_cfg.clash.node_name, outcome.new_ip
+                        if updated_cfg.clash.node_name.trim().is_empty() {
+                            format!("(同 IP {})", outcome.old_ip)
+                        } else {
+                            updated_cfg.clash.node_name.clone()
+                        },
+                        outcome.new_ip
                     ),
                 );
-                let sync_res = clash::sync_clash_ip(&updated_cfg.clash, &outcome.new_ip);
+                let sync_res = clash::sync_clash_ip_with_old(
+                    &updated_cfg.clash,
+                    &outcome.new_ip,
+                    Some(&outcome.old_ip),
+                );
                 clash_synced = sync_res.ok;
                 sync_detail = sync_res.message.clone();
                 push_log(inner, if sync_res.ok { "INFO" } else { "WARN" }, &sync_res.message);
                 if let Ok(mut g) = inner.lock() {
                     g.last_sync = Some(sync_res);
                 }
+            } else if updated_cfg.clash.enabled {
+                sync_detail = "未绑定 Clash 节点，已跳过同步".into();
+                push_log(inner, "WARN", "未匹配到 Clash 目标节点，已跳过 Clash 同步，请在「Clash」页确认");
             }
 
             // Wait briefly for Azure dataplane + Clash reload propagation, then verify Google 204
@@ -366,7 +461,10 @@ fn execute_full_swap(
                 }
             }
 
-            let refreshed_clash = clash::inspect_clash_status(&updated_cfg.clash);
+            let refreshed_clash = clash::inspect_clash_status_for_vm(
+                &updated_cfg.clash,
+                &updated_cfg.azure_target.last_known_ip,
+            );
 
             let history_item = SwapHistoryItem {
                 timestamp: ts_full.clone(),
@@ -470,7 +568,8 @@ async fn get_dashboard(refresh_azure: Option<bool>, state: State<'_, AppState>) 
             g.config.clone()
         };
 
-        let clash_info = clash::inspect_clash_status(&cfg.clash);
+        let clash_info =
+            clash::inspect_clash_status_for_vm(&cfg.clash, &cfg.azure_target.last_known_ip);
 
         if do_refresh {
             let cli = azure::detect_azure_cli(&cfg.azure_direct_proxy);
@@ -483,13 +582,23 @@ async fn get_dashboard(refresh_azure: Option<bool>, state: State<'_, AppState>) 
                 g.az_cli = cli;
                 g.az_account = acc;
                 g.clash = clash_info;
-                if g.watchdog_state == "unconfigured" || g.watchdog_state == "running" {
+                if matches!(
+                    g.watchdog_state.as_str(),
+                    "unconfigured" | "unconfigured_clash" | "running"
+                ) {
                     g.watchdog_state =
-                        compute_idle_watchdog_state(&g.config, g.az_account.logged_in);
+                        compute_idle_watchdog_state(&g.config, g.az_account.logged_in, &g.clash);
                 }
             }
         } else if let Ok(mut g) = inner.lock() {
             g.clash = clash_info;
+            if matches!(
+                g.watchdog_state.as_str(),
+                "unconfigured" | "unconfigured_clash" | "running"
+            ) {
+                g.watchdog_state =
+                    compute_idle_watchdog_state(&g.config, g.az_account.logged_in, &g.clash);
+            }
         }
 
         let g = inner.lock().map_err(|_| "状态锁异常")?;
@@ -569,7 +678,7 @@ async fn manual_sync_clash(
 ) -> Result<ClashSyncResult, String> {
     let inner = state.inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (clash_cfg, target_ip) = {
+        let (clash_cfg, target_ip, old_ip_hint, vm_ip) = {
             let g = inner.lock().map_err(|_| "状态锁异常")?;
             let ip = ip_override
                 .filter(|s| !s.trim().is_empty())
@@ -583,14 +692,24 @@ async fn manual_sync_clash(
                     }
                 })
                 .unwrap_or_default();
-            (g.config.clash.clone(), ip)
+            let old_hint = if !g.clash.node_current_ip.is_empty() {
+                Some(g.clash.node_current_ip.clone())
+            } else {
+                None
+            };
+            (
+                g.config.clash.clone(),
+                ip,
+                old_hint,
+                g.config.azure_target.last_known_ip.clone(),
+            )
         };
         if target_ip.is_empty() {
             return Err("当前没有可同步的 IP，请先刷新 Azure 目标或填写 IP".into());
         }
-        let res = clash::sync_clash_ip(&clash_cfg, &target_ip);
+        let res = clash::sync_clash_ip_with_old(&clash_cfg, &target_ip, old_ip_hint.as_deref());
         push_log(&inner, if res.ok { "INFO" } else { "WARN" }, &res.message);
-        let refreshed = clash::inspect_clash_status(&clash_cfg);
+        let refreshed = clash::inspect_clash_status_for_vm(&clash_cfg, &vm_ip);
         if let Ok(mut g) = inner.lock() {
             g.last_sync = Some(res.clone());
             g.clash = refreshed;
@@ -617,7 +736,7 @@ fn set_watchdog_interval(
         g.watchdog_state = "off".into();
         g.next_check_at = None;
     } else {
-        g.watchdog_state = compute_idle_watchdog_state(&g.config, g.az_account.logged_in);
+        g.watchdog_state = compute_idle_watchdog_state(&g.config, g.az_account.logged_in, &g.clash);
         g.next_check_at = Some(Instant::now() + Duration::from_secs(minutes as u64 * 60));
     }
     let wd = build_watchdog_status(&g);
@@ -671,7 +790,7 @@ fn reset_watchdog_circuit(app: AppHandle, state: State<'_, AppState>) -> Result<
     let mut g = state.inner.lock().map_err(|_| "状态锁异常")?;
     g.consecutive_swap_failures = 0;
     g.cooldown_until = None;
-    g.watchdog_state = compute_idle_watchdog_state(&g.config, g.az_account.logged_in);
+    g.watchdog_state = compute_idle_watchdog_state(&g.config, g.az_account.logged_in, &g.clash);
     if g.config.watchdog_interval_min > 0 {
         g.next_check_at = Some(Instant::now() + Duration::from_secs(15));
     }
@@ -794,8 +913,9 @@ async fn az_login_browser(
                 g.config.azure_target.subscription_name = acc.subscription_name.clone();
                 let _ = config::save_config(&g.config);
             }
-            if g.watchdog_state == "unconfigured" {
-                g.watchdog_state = compute_idle_watchdog_state(&g.config, true);
+            if g.watchdog_state == "unconfigured" || g.watchdog_state == "unconfigured_clash" {
+                g.watchdog_state =
+                    compute_idle_watchdog_state(&g.config, true, &g.clash);
             }
         }
         emit_state_changed(&app);
@@ -877,8 +997,9 @@ async fn az_login_device_code(
                 g.config.azure_target.subscription_name = acc.subscription_name.clone();
                 let _ = config::save_config(&g.config);
             }
-            if g.watchdog_state == "unconfigured" {
-                g.watchdog_state = compute_idle_watchdog_state(&g.config, true);
+            if g.watchdog_state == "unconfigured" || g.watchdog_state == "unconfigured_clash" {
+                g.watchdog_state =
+                    compute_idle_watchdog_state(&g.config, true, &g.clash);
             }
         }
         emit_state_changed(&app_clone);
@@ -909,7 +1030,7 @@ async fn az_logout(app: AppHandle, state: State<'_, AppState>) -> Result<String,
         let msg = azure::logout(&proxy)?;
         if let Ok(mut g) = inner.lock() {
             g.az_account = AzureAccountInfo::default();
-            if g.watchdog_state == "running" {
+            if g.watchdog_state == "running" || g.watchdog_state == "unconfigured_clash" {
                 g.watchdog_state = "unconfigured".into();
             }
         }
@@ -1019,9 +1140,6 @@ async fn select_az_vm(
             }
             g.config.azure_target = t;
             let _ = config::save_config(&g.config);
-            if g.watchdog_state == "unconfigured" {
-                g.watchdog_state = compute_idle_watchdog_state(&g.config, g.az_account.logged_in);
-            }
         }
         push_log(
             &inner,
@@ -1031,6 +1149,53 @@ async fn select_az_vm(
                 net.resource_group, net.vm_name, net.current_ip, net.sku_name, net.nic_name
             ),
         );
+
+        // Automatically match Clash node by VM public IP (never blindly guess an unrelated node)
+        if !net.current_ip.trim().is_empty() {
+            let clash_cfg_snap = inner.lock().ok().map(|g| g.config.clash.clone());
+            if let Some(ccfg) = clash_cfg_snap {
+                let m = clash::match_node_by_vm_ip(&ccfg, &net.current_ip);
+                if m.matched {
+                    let mut updated_ccfg = ccfg.clone();
+                    updated_ccfg.node_name = m.node_name.clone();
+                    let refreshed =
+                        clash::inspect_clash_status_for_vm(&updated_ccfg, &net.current_ip);
+                    if let Ok(mut g) = inner.lock() {
+                        g.config.clash.node_name = m.node_name.clone();
+                        let _ = config::save_config(&g.config);
+                        g.clash = refreshed;
+                        if matches!(
+                            g.watchdog_state.as_str(),
+                            "unconfigured" | "unconfigured_clash" | "running"
+                        ) {
+                            g.watchdog_state = compute_idle_watchdog_state(
+                                &g.config,
+                                g.az_account.logged_in,
+                                &g.clash,
+                            );
+                        }
+                    }
+                    push_log(&inner, "INFO", &m.message);
+                    let _ = ensure_node_probe_proxy_if_needed(&app, &inner, false);
+                } else {
+                    let refreshed = clash::inspect_clash_status_for_vm(&ccfg, &net.current_ip);
+                    if let Ok(mut g) = inner.lock() {
+                        g.clash = refreshed;
+                        if matches!(
+                            g.watchdog_state.as_str(),
+                            "unconfigured" | "unconfigured_clash" | "running"
+                        ) {
+                            g.watchdog_state = compute_idle_watchdog_state(
+                                &g.config,
+                                g.az_account.logged_in,
+                                &g.clash,
+                            );
+                        }
+                    }
+                    push_log(&inner, "WARN", &m.message);
+                }
+            }
+        }
         emit_state_changed(&app);
         Ok(net)
     })
@@ -1260,12 +1425,24 @@ fn save_settings(
             traffic_billing_day: billing.traffic_billing_day.clamp(1, 28),
         };
         config::save_config(&g.config)?;
-        g.clash = clash::inspect_clash_status(&g.config.clash);
+        g.clash = clash::inspect_clash_status_for_vm(
+            &g.config.clash,
+            &g.config.azure_target.last_known_ip,
+        );
+        if matches!(
+            g.watchdog_state.as_str(),
+            "unconfigured" | "unconfigured_clash" | "running"
+        ) {
+            g.watchdog_state =
+                compute_idle_watchdog_state(&g.config, g.az_account.logged_in, &g.clash);
+        }
         let bcfg = g.config.billing.clone();
         let loc = g.config.azure_target.location.clone();
         config::apply_billing_config_defaults(&mut g.billing, &bcfg, &loc);
         config::save_billing_cache(&g.billing);
     }
+    // Keep managed `azureip-guard-probe` listener target in sync if user switched Clash node
+    let _ = ensure_node_probe_proxy_if_needed(&app, &state.inner, false);
     push_log(&state.inner, "INFO", "已保存配置");
     emit_state_changed(&app);
     build_snapshot(&state)
@@ -1323,7 +1500,11 @@ async fn ensure_clash_direct_port(
             g.config.clash.clone()
         };
         let out = clash::ensure_direct_listener(&clash_cfg)?;
-        let refreshed = clash::inspect_clash_status(&clash_cfg);
+        let vm_ip = inner
+            .lock()
+            .map(|g| g.config.azure_target.last_known_ip.clone())
+            .unwrap_or_default();
+        let refreshed = clash::inspect_clash_status_for_vm(&clash_cfg, &vm_ip);
         if let Ok(mut g) = inner.lock() {
             g.config.azure_direct_proxy = out.proxy_url.clone();
             let _ = config::save_config(&g.config);
@@ -1335,6 +1516,89 @@ async fn ensure_clash_direct_port(
     })
     .await
     .map_err(|e| format!("注入直连端口异常: {}", e))?
+}
+
+#[tauri::command]
+async fn ensure_clash_node_probe_port(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DirectPortOutcome, String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (clash_cfg, vm_ip) = {
+            let g = inner.lock().map_err(|_| "状态锁异常")?;
+            (
+                g.config.clash.clone(),
+                g.config.azure_target.last_known_ip.clone(),
+            )
+        };
+        let out = clash::ensure_node_probe_listener(&clash_cfg)?;
+        let refreshed = clash::inspect_clash_status_for_vm(&clash_cfg, &vm_ip);
+        if let Ok(mut g) = inner.lock() {
+            g.config.probe_proxy_url = out.proxy_url.clone();
+            let _ = config::save_config(&g.config);
+            g.clash = refreshed;
+            if matches!(
+                g.watchdog_state.as_str(),
+                "unconfigured" | "unconfigured_clash" | "running"
+            ) {
+                g.watchdog_state =
+                    compute_idle_watchdog_state(&g.config, g.az_account.logged_in, &g.clash);
+            }
+        }
+        push_log(&inner, "INFO", &out.message);
+        emit_state_changed(&app);
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("注入节点专用判定端口异常: {}", e))?
+}
+
+#[tauri::command]
+async fn match_clash_node_by_vm_ip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<NodeMatchOutcome, String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (clash_cfg, vm_ip) = {
+            let g = inner.lock().map_err(|_| "状态锁异常")?;
+            (
+                g.config.clash.clone(),
+                g.config.azure_target.last_known_ip.clone(),
+            )
+        };
+        let res = clash::match_node_by_vm_ip(&clash_cfg, &vm_ip);
+        if res.matched {
+            let mut updated_ccfg = clash_cfg.clone();
+            updated_ccfg.node_name = res.node_name.clone();
+            let refreshed = clash::inspect_clash_status_for_vm(&updated_ccfg, &vm_ip);
+            if let Ok(mut g) = inner.lock() {
+                g.config.clash.node_name = res.node_name.clone();
+                let _ = config::save_config(&g.config);
+                g.clash = refreshed;
+                if matches!(
+                    g.watchdog_state.as_str(),
+                    "unconfigured" | "unconfigured_clash" | "running"
+                ) {
+                    g.watchdog_state =
+                        compute_idle_watchdog_state(&g.config, g.az_account.logged_in, &g.clash);
+                }
+            }
+            push_log(&inner, "INFO", &res.message);
+            let _ = ensure_node_probe_proxy_if_needed(&app, &inner, false);
+        } else {
+            let refreshed = clash::inspect_clash_status_for_vm(&clash_cfg, &vm_ip);
+            if let Ok(mut g) = inner.lock() {
+                g.clash = refreshed;
+            }
+            push_log(&inner, "WARN", &res.message);
+        }
+        emit_state_changed(&app);
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("匹配 Clash 节点异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1579,12 +1843,16 @@ fn spawn_watchdog_thread(
                 || g.watchdog_state == "tripped"
                 || !g.config.azure_target.is_configured()
                 || !g.az_account.logged_in
+                || !is_watchdog_probe_ready(&g.config, &g.clash)
             {
                 if g.config.watchdog_interval_min > 0
-                    && g.watchdog_state == "running"
-                    && (!g.config.azure_target.is_configured() || !g.az_account.logged_in)
+                    && matches!(
+                        g.watchdog_state.as_str(),
+                        "running" | "unconfigured" | "unconfigured_clash"
+                    )
                 {
-                    g.watchdog_state = "unconfigured".into();
+                    g.watchdog_state =
+                        compute_idle_watchdog_state(&g.config, g.az_account.logged_in, &g.clash);
                 }
                 false
             } else if let Some(cd) = g.cooldown_until {
@@ -1759,19 +2027,17 @@ fn spawn_watchdog_thread(
 pub fn run() {
     let mut cfg = config::load_config();
     let start_background = std::env::args().any(|a| a.eq_ignore_ascii_case("--background"));
-    let mut clash_init = clash::inspect_clash_status(&cfg.clash);
-    // Auto-select an Azure proxy node on fresh installs without hardcoding personal node names
-    if cfg.clash.node_name.trim().is_empty() && !clash_init.available_nodes.is_empty() {
-        let picked = clash_init
-            .available_nodes
-            .iter()
-            .find(|n| n.to_ascii_lowercase().contains("azure"))
-            .or_else(|| clash_init.available_nodes.first())
-            .cloned()
-            .unwrap_or_default();
-        if !picked.is_empty() {
-            cfg.clash.node_name = picked;
-            clash_init = clash::inspect_clash_status(&cfg.clash);
+    let mut clash_init =
+        clash::inspect_clash_status_for_vm(&cfg.clash, &cfg.azure_target.last_known_ip);
+    // Only auto-select a Clash node on startup when it matches the bound VM's exact public IP.
+    // Never guess an unrelated node (e.g. first airport proxy) when no IP match exists.
+    if cfg.clash.node_name.trim().is_empty() && !cfg.azure_target.last_known_ip.trim().is_empty() {
+        let m = clash::match_node_by_vm_ip(&cfg.clash, &cfg.azure_target.last_known_ip);
+        if m.matched {
+            cfg.clash.node_name = m.node_name;
+            let _ = config::save_config(&cfg);
+            clash_init =
+                clash::inspect_clash_status_for_vm(&cfg.clash, &cfg.azure_target.last_known_ip);
         }
     }
     let billing_init = config::load_billing_cache(&cfg.billing, &cfg.azure_target.location);
@@ -1874,6 +2140,8 @@ pub fn run() {
             test_proxy_port,
             test_direct_proxy,
             ensure_clash_direct_port,
+            ensure_clash_node_probe_port,
+            match_clash_node_by_vm_ip,
             toggle_autostart,
             create_desktop_shortcut,
             open_dir,
@@ -1965,6 +2233,7 @@ pub fn run() {
             let app_boot = app.handle().clone();
             thread::spawn(move || {
                 let proxy = ensure_direct_proxy_ready(&app_boot, &inner_boot);
+                let _ = ensure_node_probe_proxy_if_needed(&app_boot, &inner_boot, false);
                 let cli = azure::detect_azure_cli(&proxy);
                 let acc = if cli.installed {
                     azure::get_account(&proxy)
@@ -1974,9 +2243,12 @@ pub fn run() {
                 if let Ok(mut g) = inner_boot.lock() {
                     g.az_cli = cli;
                     g.az_account = acc;
-                    if g.watchdog_state == "unconfigured" || g.watchdog_state == "running" {
+                    if matches!(
+                        g.watchdog_state.as_str(),
+                        "unconfigured" | "unconfigured_clash" | "running"
+                    ) {
                         g.watchdog_state =
-                            compute_idle_watchdog_state(&g.config, g.az_account.logged_in);
+                            compute_idle_watchdog_state(&g.config, g.az_account.logged_in, &g.clash);
                     }
                 }
                 emit_state_changed(&app_boot);

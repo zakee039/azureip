@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +21,12 @@ pub struct ClashProfileItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClashNodeInfo {
+    pub name: String,
+    pub server: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClashStatusInfo {
     pub verge_dir: String,
     pub verge_found: bool,
@@ -31,10 +37,14 @@ pub struct ClashStatusInfo {
     pub active_profile_file: String,
     pub node_name: String,
     pub node_current_ip: String,
+    pub matched_node_in_active: bool,
     pub available_nodes: Vec<String>,
+    pub available_node_details: Vec<ClashNodeInfo>,
+    pub other_profile_ip_matches: Vec<String>,
     pub local_profiles: Vec<ClashProfileItem>,
     pub detected_direct_port: Option<u16>,
     pub detected_mixed_port: Option<u16>,
+    pub detected_node_probe_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +53,15 @@ pub struct DirectPortOutcome {
     pub proxy_url: String,
     pub injected: bool,
     pub reloaded: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeMatchOutcome {
+    pub matched: bool,
+    pub node_name: String,
+    pub matched_count: usize,
+    pub other_profiles: Vec<String>,
     pub message: String,
 }
 
@@ -682,6 +701,312 @@ pub fn is_proxy_reachable(proxy_url: &str) -> bool {
     }
 }
 
+/// Detect listener port targeting a specific proxy name (or matching a managed listener name).
+pub fn detect_listener_port_for_proxy(content: &str, target_proxy: &str, managed_name: Option<&str>) -> Option<(u16, String, String)> {
+    let target = target_proxy.trim();
+    if target.is_empty() && managed_name.is_none() {
+        return None;
+    }
+    let mut in_listeners = false;
+    let mut listeners_indent = 0usize;
+    let mut cur_name = String::new();
+    let mut cur_port: Option<u16> = None;
+    let mut cur_proxy = String::new();
+    let mut managed_hit: Option<(u16, String, String)> = None;
+
+    let check_item = |name: &str,
+                      port: Option<u16>,
+                      proxy: &str,
+                      managed_hit: &mut Option<(u16, String, String)>|
+     -> Option<(u16, String, String)> {
+        let p = port?;
+        if !target.is_empty() && proxy == target {
+            return Some((p, name.to_string(), proxy.to_string()));
+        }
+        if let Some(mn) = managed_name {
+            if name == mn {
+                *managed_hit = Some((p, name.to_string(), proxy.to_string()));
+            }
+        }
+        None
+    };
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let ind = indent_of(line);
+        if !in_listeners {
+            if trimmed == "listeners:" || trimmed.starts_with("listeners:") {
+                let after = trimmed["listeners:".len()..].trim();
+                if after.is_empty() || after.starts_with('#') {
+                    in_listeners = true;
+                    listeners_indent = ind;
+                }
+            }
+            continue;
+        }
+        if ind <= listeners_indent && !trimmed.starts_with('-') {
+            if let Some(hit) = check_item(&cur_name, cur_port, &cur_proxy, &mut managed_hit) {
+                return Some(hit);
+            }
+            break;
+        }
+        if trimmed.starts_with('-') {
+            if let Some(hit) = check_item(&cur_name, cur_port, &cur_proxy, &mut managed_hit) {
+                return Some(hit);
+            }
+            cur_name.clear();
+            cur_port = None;
+            cur_proxy.clear();
+            let after = trimmed[1..].trim();
+            if after.starts_with('{') && after.ends_with('}') {
+                let inner = &after[1..after.len() - 1];
+                let mut n = String::new();
+                let mut p: Option<u16> = None;
+                let mut pr = String::new();
+                for part in inner.split(',') {
+                    if let Some((k, v)) = part.split_once(':') {
+                        let cv = unquote_yaml_scalar(v);
+                        match k.trim() {
+                            "name" => n = cv,
+                            "port" => p = cv.parse::<u16>().ok(),
+                            "proxy" => pr = cv,
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(hit) = check_item(&n, p, &pr, &mut managed_hit) {
+                    return Some(hit);
+                }
+                continue;
+            }
+            if let Some((k, v)) = after.split_once(':') {
+                let cv = unquote_yaml_scalar(strip_inline_comment(v));
+                match k.trim() {
+                    "name" => cur_name = cv,
+                    "port" => cur_port = cv.parse::<u16>().ok(),
+                    "proxy" => cur_proxy = cv,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let cv = unquote_yaml_scalar(strip_inline_comment(v));
+            match k.trim() {
+                "name" => cur_name = cv,
+                "port" => cur_port = cv.parse::<u16>().ok(),
+                "proxy" => cur_proxy = cv,
+                _ => {}
+            }
+        }
+    }
+    if let Some(hit) = check_item(&cur_name, cur_port, &cur_proxy, &mut managed_hit) {
+        return Some(hit);
+    }
+    managed_hit
+}
+
+fn format_yaml_scalar(v: &str) -> String {
+    if v.is_empty()
+        || v.contains([':', '#', '{', '}', '[', ']', ',', '"', '\''])
+        || v.starts_with(['-', '?', '*', '&', '!', '%', '@', '`', ' '])
+        || v.ends_with(' ')
+    {
+        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        v.to_string()
+    }
+}
+
+/// Upsert a named mixed listener (e.g. `azureip-guard-probe`) targeting `proxy_target` in YAML.
+/// - If a listener already targets `proxy_target`, does nothing (reuses it).
+/// - If a listener named `listener_name` already exists with a different `proxy:`, updates its `proxy:` in place.
+/// - Otherwise inserts a new listener entry into `listeners:` (creating the block if absent).
+/// Returns `(updated_content, changed, effective_port)`.
+pub fn upsert_named_listener_in_yaml(
+    content: &str,
+    listener_name: &str,
+    port: u16,
+    proxy_target: &str,
+) -> (String, bool, u16) {
+    if let Some((existing_port, _existing_name, existing_proxy)) =
+        detect_listener_port_for_proxy(content, proxy_target, Some(listener_name))
+    {
+        if existing_proxy == proxy_target {
+            return (content.to_string(), false, existing_port);
+        }
+        // Existing managed listener points to an older proxy node -> update its `proxy:` line in place!
+        let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+        let has_trailing_nl = content.ends_with('\n');
+        let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+        let mut in_listeners = false;
+        let mut listeners_indent = 0usize;
+        let mut in_target_item = false;
+        let mut updated = false;
+
+        for line in lines.iter_mut() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let ind = indent_of(line);
+            if !in_listeners {
+                if ind == 0 && trimmed.starts_with("listeners:") {
+                    let after = strip_inline_comment(&trimmed["listeners:".len()..]).trim();
+                    if after.is_empty() {
+                        in_listeners = true;
+                        listeners_indent = ind;
+                    }
+                }
+                continue;
+            }
+            if ind <= listeners_indent && !trimmed.starts_with('-') {
+                break;
+            }
+            if trimmed.starts_with('-') {
+                in_target_item = false;
+                let after = trimmed[1..].trim();
+                if let Some((k, v)) = after.split_once(':') {
+                    if k.trim() == "name" && unquote_yaml_scalar(strip_inline_comment(v)) == listener_name {
+                        in_target_item = true;
+                    }
+                }
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                if key == "name" && unquote_yaml_scalar(strip_inline_comment(v)) == listener_name {
+                    in_target_item = true;
+                } else if in_target_item && key == "proxy" {
+                    if let Some(pos) = line.find("proxy:") {
+                        let prefix = &line[..pos + "proxy:".len()];
+                        *line = format!("{} {}", prefix, format_yaml_scalar(proxy_target));
+                        updated = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if updated {
+            let mut out = lines.join(eol);
+            if has_trailing_nl || !out.is_empty() {
+                out.push_str(eol);
+            }
+            return (out, true, existing_port);
+        }
+    }
+
+    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let has_trailing_nl = content.ends_with('\n');
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+
+    let mut listeners_line: Option<usize> = None;
+    let mut listeners_inline_empty = false;
+    let mut listeners_indent = 0usize;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if indent_of(line) == 0 && trimmed.starts_with("listeners:") {
+            let after = strip_inline_comment(&trimmed["listeners:".len()..]).trim();
+            if after.is_empty() {
+                listeners_line = Some(idx);
+                listeners_indent = 0;
+                break;
+            } else if after == "[]" {
+                listeners_line = Some(idx);
+                listeners_inline_empty = true;
+                listeners_indent = 0;
+                break;
+            }
+        }
+    }
+
+    let formatted_proxy = format_yaml_scalar(proxy_target);
+    if let Some(start_idx) = listeners_line {
+        if listeners_inline_empty {
+            lines[start_idx] = "listeners:".into();
+        }
+        let mut insert_at = start_idx + 1;
+        let mut item_indent: Option<usize> = None;
+        for idx in (start_idx + 1)..lines.len() {
+            let trimmed = lines[idx].trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let ind = indent_of(&lines[idx]);
+            if ind <= listeners_indent && !trimmed.starts_with('-') {
+                break;
+            }
+            if trimmed.starts_with('-') && item_indent.is_none() {
+                item_indent = Some(ind);
+            }
+            insert_at = idx + 1;
+        }
+
+        let pad = " ".repeat(item_indent.unwrap_or(0));
+        let entry = vec![
+            format!("{}- name: {}", pad, listener_name),
+            format!("{}  type: mixed", pad),
+            format!("{}  listen: 127.0.0.1", pad),
+            format!("{}  port: {}", pad, port),
+            format!("{}  proxy: {}", pad, formatted_proxy),
+        ];
+        for (offset, el) in entry.into_iter().enumerate() {
+            lines.insert(insert_at + offset, el);
+        }
+    } else {
+        if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("listeners:".into());
+        lines.push(format!("- name: {}", listener_name));
+        lines.push("  type: mixed".into());
+        lines.push("  listen: 127.0.0.1".into());
+        lines.push(format!("  port: {}", port));
+        lines.push(format!("  proxy: {}", formatted_proxy));
+    }
+
+    let mut out = lines.join(eol);
+    if has_trailing_nl || !out.is_empty() {
+        out.push_str(eol);
+    }
+    (out, true, port)
+}
+
+pub fn choose_free_probe_port(used_ports: &[u16]) -> Option<u16> {
+    const CANDIDATES: &[u16] = &[17888, 17894, 17895, 17896, 27888, 27891, 37888];
+    for &p in CANDIDATES {
+        if !used_ports.contains(&p) && TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return Some(p);
+        }
+    }
+    TcpListener::bind(("127.0.0.1", 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+}
+
+pub fn is_valid_public_ipv4(s: &str) -> bool {
+    match s.trim().parse::<Ipv4Addr>() {
+        Ok(ip) => {
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ip.is_broadcast()
+                && !ip.is_multicast()
+        }
+        Err(_) => false,
+    }
+}
+
 pub fn choose_free_direct_port(used_ports: &[u16]) -> Option<u16> {
     const CANDIDATES: &[u16] = &[7889, 17889, 17890, 17891, 17892, 17893, 27889, 27890, 37889];
     for &p in CANDIDATES {
@@ -695,13 +1020,15 @@ pub fn choose_free_direct_port(used_ports: &[u16]) -> Option<u16> {
         .map(|a| a.port())
 }
 
-/// Replace `server:` for `target_node` inside `proxies:` while preserving comments, indentation, and line endings.
-/// Returns `Ok((updated_content, old_ip, changed))`.
-pub fn replace_node_server_in_yaml(
+/// Replace `server:` for `target_node` (and optionally any sibling nodes sharing `same_old_ip`) inside `proxies:`
+/// while preserving comments, indentation, and line endings.
+/// Returns `Ok((updated_content, old_ip, updated_node_names, changed))`.
+pub fn replace_nodes_server_in_yaml(
     content: &str,
     target_node: &str,
+    same_old_ip: Option<&str>,
     new_ip: &str,
-) -> Result<(String, String, bool), String> {
+) -> Result<(String, String, Vec<String>, bool), String> {
     let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let has_trailing_nl = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
@@ -750,8 +1077,74 @@ pub fn replace_node_server_in_yaml(
         items.push((st, lines.len()));
     }
 
-    let mut found_node = false;
-    let mut old_ip = String::new();
+    // First pass: find target_node's current server so sibling matching can use it even if caller omitted hint
+    let mut found_target = false;
+    let mut target_old_ip = String::new();
+    for &(start, end) in &items {
+        let first_trimmed = lines[start].trim();
+        let after_dash = first_trimmed.trim_start_matches('-').trim();
+        if after_dash.starts_with('{') && after_dash.ends_with('}') {
+            let inner = &after_dash[1..after_dash.len() - 1];
+            let mut n = String::new();
+            let mut s = String::new();
+            for part in inner.split(',') {
+                if let Some((k, v)) = part.split_once(':') {
+                    match k.trim() {
+                        "name" => n = unquote_yaml_scalar(v),
+                        "server" => s = unquote_yaml_scalar(v),
+                        _ => {}
+                    }
+                }
+            }
+            if !target_node.is_empty() && n == target_node {
+                found_target = true;
+                target_old_ip = s;
+                break;
+            }
+            continue;
+        }
+        let mut n = String::new();
+        let mut s = String::new();
+        for idx in start..end {
+            let trimmed = lines[idx].trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let effective = if idx == start {
+                trimmed.trim_start_matches('-').trim()
+            } else {
+                trimmed
+            };
+            if let Some((k, v)) = effective.split_once(':') {
+                let cv = unquote_yaml_scalar(strip_inline_comment(v));
+                match k.trim() {
+                    "name" => n = cv,
+                    "server" if s.is_empty() => s = cv,
+                    _ => {}
+                }
+            }
+        }
+        if !target_node.is_empty() && n == target_node {
+            found_target = true;
+            target_old_ip = s;
+            break;
+        }
+    }
+
+    let sibling_old_ip: Option<String> = same_old_ip
+        .filter(|ip| is_valid_public_ipv4(ip))
+        .map(str::to_string)
+        .or_else(|| {
+            if same_old_ip.is_some() && is_valid_public_ipv4(&target_old_ip) {
+                Some(target_old_ip.clone())
+            } else {
+                None
+            }
+        });
+
+    let mut matched_any = false;
+    let mut old_ip = target_old_ip.clone();
+    let mut updated_names: Vec<String> = Vec::new();
     let mut changed = false;
 
     for (start, end) in items {
@@ -761,24 +1154,30 @@ pub fn replace_node_server_in_yaml(
         // Inline flow format: - { name: Azure-Node, server: 203.0.113.10, ... }
         if after_dash.starts_with('{') && after_dash.ends_with('}') {
             let inner = &after_dash[1..after_dash.len() - 1];
-            let mut matched_name = false;
+            let mut node_n = String::new();
             let mut cur_srv = String::new();
             for part in inner.split(',') {
                 if let Some((k, v)) = part.split_once(':') {
                     match k.trim() {
-                        "name" => {
-                            if unquote_yaml_scalar(v) == target_node {
-                                matched_name = true;
-                            }
-                        }
+                        "name" => node_n = unquote_yaml_scalar(v),
                         "server" => cur_srv = unquote_yaml_scalar(v),
                         _ => {}
                     }
                 }
             }
-            if matched_name {
-                found_node = true;
-                old_ip = cur_srv.clone();
+            let is_target = !target_node.is_empty() && node_n == target_node;
+            let is_sibling = sibling_old_ip
+                .as_deref()
+                .map(|sip| !cur_srv.is_empty() && cur_srv == sip)
+                .unwrap_or(false);
+            if is_target || is_sibling {
+                matched_any = true;
+                if old_ip.is_empty() {
+                    old_ip = cur_srv.clone();
+                }
+                if !node_n.is_empty() && !updated_names.contains(&node_n) {
+                    updated_names.push(node_n);
+                }
                 if cur_srv != new_ip {
                     let rebuilt_parts: Vec<String> = inner
                         .split(',')
@@ -809,13 +1208,13 @@ pub fn replace_node_server_in_yaml(
                     );
                     changed = true;
                 }
-                break;
             }
             continue;
         }
 
         // Standard multi-line YAML proxy block
-        let mut matched_name = false;
+        let mut node_n = String::new();
+        let mut cur_srv = String::new();
         let mut server_line_idx: Option<usize> = None;
 
         for idx in start..end {
@@ -831,18 +1230,21 @@ pub fn replace_node_server_in_yaml(
             if let Some((k, v)) = effective.split_once(':') {
                 let key = k.trim();
                 if key == "name" {
-                    let parsed = unquote_yaml_scalar(strip_inline_comment(v));
-                    if parsed == target_node {
-                        matched_name = true;
-                    }
+                    node_n = unquote_yaml_scalar(strip_inline_comment(v));
                 } else if key == "server" && server_line_idx.is_none() {
+                    cur_srv = unquote_yaml_scalar(strip_inline_comment(v));
                     server_line_idx = Some(idx);
                 }
             }
         }
 
-        if matched_name {
-            found_node = true;
+        let is_target = !target_node.is_empty() && node_n == target_node;
+        let is_sibling = sibling_old_ip
+            .as_deref()
+            .map(|sip| !cur_srv.is_empty() && cur_srv == sip)
+            .unwrap_or(false);
+        if is_target || is_sibling {
+            matched_any = true;
             if let Some(sidx) = server_line_idx {
                 let line = &lines[sidx];
                 if let Some(colon_pos) = line.find("server:") {
@@ -851,7 +1253,12 @@ pub fn replace_node_server_in_yaml(
                     let clean_part = strip_inline_comment(rest);
                     let comment_part = &rest[clean_part.len()..];
                     let cur_val = unquote_yaml_scalar(clean_part);
-                    old_ip = cur_val.clone();
+                    if old_ip.is_empty() {
+                        old_ip = cur_val.clone();
+                    }
+                    if !node_n.is_empty() && !updated_names.contains(&node_n) {
+                        updated_names.push(node_n);
+                    }
                     if cur_val != new_ip {
                         let trimmed_v = clean_part.trim();
                         let formatted_new = if trimmed_v.starts_with('"') && trimmed_v.ends_with('"') {
@@ -865,14 +1272,13 @@ pub fn replace_node_server_in_yaml(
                         changed = true;
                     }
                 }
-            } else {
+            } else if is_target {
                 return Err(format!("节点 {} 缺少 server 字段", target_node));
             }
-            break;
         }
     }
 
-    if !found_node {
+    if !matched_any && !found_target {
         return Err(format!("未在配置中找到节点 {}", target_node));
     }
 
@@ -880,7 +1286,18 @@ pub fn replace_node_server_in_yaml(
     if has_trailing_nl {
         out.push_str(eol);
     }
-    Ok((out, old_ip, changed))
+    Ok((out, old_ip, updated_names, changed))
+}
+
+/// Convenience wrapper replacing a single named node's `server:` field.
+#[allow(dead_code)]
+pub fn replace_node_server_in_yaml(
+    content: &str,
+    target_node: &str,
+    new_ip: &str,
+) -> Result<(String, String, bool), String> {
+    let (out, old, _names, changed) = replace_nodes_server_in_yaml(content, target_node, None, new_ip)?;
+    Ok((out, old, changed))
 }
 
 /// Write file atomically without leaving any `.bak` backup file behind.
@@ -976,8 +1393,13 @@ fn parse_verge_profiles_yaml(content: &str) -> (String, Vec<(String, String, Str
 }
 
 pub fn inspect_clash_status(clash_cfg: &ClashSyncConfig) -> ClashStatusInfo {
+    inspect_clash_status_for_vm(clash_cfg, "")
+}
+
+pub fn inspect_clash_status_for_vm(clash_cfg: &ClashSyncConfig, vm_ip: &str) -> ClashStatusInfo {
     let verge_dir = PathBuf::from(&clash_cfg.verge_dir);
     let verge_found = verge_dir.is_dir();
+    let vm_ip_trimmed = vm_ip.trim();
 
     let pipe_name = discover_mihomo_pipe().unwrap_or_default();
     let mut mihomo_running = false;
@@ -998,9 +1420,14 @@ pub fn inspect_clash_status(clash_cfg: &ClashSyncConfig) -> ClashStatusInfo {
     let mut active_profile_file = String::new();
     let mut local_profiles = Vec::new();
     let mut available_nodes = Vec::new();
+    let mut available_node_details: Vec<ClashNodeInfo> = Vec::new();
+    let mut other_profile_ip_matches: Vec<String> = Vec::new();
     let mut node_current_ip = String::new();
+    let mut matched_node_in_active = false;
     let mut detected_direct_port = None;
     let mut detected_mixed_port = None;
+    let mut detected_node_probe_port = None;
+    let target_node = clash_cfg.node_name.trim();
 
     if verge_found {
         // Inspect runtime clash-verge.yaml first for authoritative active listeners & mixed-port
@@ -1009,6 +1436,15 @@ pub fn inspect_clash_status(clash_cfg: &ClashSyncConfig) -> ClashStatusInfo {
         if let Some(ref rcontent) = runtime_content_opt {
             detected_direct_port = detect_direct_listener_port(rcontent);
             detected_mixed_port = detect_mixed_port(rcontent);
+            if !target_node.is_empty() {
+                detected_node_probe_port = detect_listener_port_for_proxy(
+                    rcontent,
+                    target_node,
+                    Some("azureip-guard-probe"),
+                )
+                .filter(|(_, _, pr)| pr == target_node)
+                .map(|(p, _, _)| p);
+            }
         }
         if detected_mixed_port.is_none() {
             if let Ok(cfg_yaml) = fs::read_to_string(verge_dir.join("config.yaml")) {
@@ -1031,21 +1467,46 @@ pub fn inspect_clash_status(clash_cfg: &ClashSyncConfig) -> ClashStatusInfo {
                         active_profile_name = name.clone();
                         active_profile_file = file.clone();
                         available_nodes = proxies.iter().map(|(n, _)| n.clone()).collect();
+                        available_node_details = proxies
+                            .iter()
+                            .map(|(n, s)| ClashNodeInfo {
+                                name: n.clone(),
+                                server: s.clone(),
+                            })
+                            .collect();
                         if detected_direct_port.is_none() {
                             detected_direct_port = detect_direct_listener_port(&pcontent);
                         }
                         if detected_mixed_port.is_none() {
                             detected_mixed_port = detect_mixed_port(&pcontent);
                         }
+                        if detected_node_probe_port.is_none() && !target_node.is_empty() {
+                            detected_node_probe_port = detect_listener_port_for_proxy(
+                                &pcontent,
+                                target_node,
+                                Some("azureip-guard-probe"),
+                            )
+                            .filter(|(_, _, pr)| pr == target_node)
+                            .map(|(p, _, _)| p);
+                        }
+                    } else if !vm_ip_trimmed.is_empty()
+                        && proxies.iter().any(|(_, s)| s == vm_ip_trimmed)
+                        && !other_profile_ip_matches.contains(&name)
+                    {
+                        other_profile_ip_matches.push(name.clone());
                     }
-                    for (pn, ps) in &proxies {
-                        if pn == &clash_cfg.node_name {
-                            has_target = true;
-                            found_ip = ps.clone();
-                            if is_current {
-                                node_current_ip = ps.clone();
+
+                    if !target_node.is_empty() {
+                        for (pn, ps) in &proxies {
+                            if pn == target_node {
+                                has_target = true;
+                                found_ip = ps.clone();
+                                if is_current {
+                                    node_current_ip = ps.clone();
+                                    matched_node_in_active = true;
+                                }
+                                break;
                             }
-                            break;
                         }
                     }
                 }
@@ -1066,11 +1527,21 @@ pub fn inspect_clash_status(clash_cfg: &ClashSyncConfig) -> ClashStatusInfo {
             let proxies = extract_proxies_from_yaml(&rcontent);
             if available_nodes.is_empty() {
                 available_nodes = proxies.iter().map(|(n, _)| n.clone()).collect();
+                available_node_details = proxies
+                    .iter()
+                    .map(|(n, s)| ClashNodeInfo {
+                        name: n.clone(),
+                        server: s.clone(),
+                    })
+                    .collect();
             }
-            for (pn, ps) in proxies {
-                if pn == clash_cfg.node_name {
-                    node_current_ip = ps;
-                    break;
+            if !target_node.is_empty() {
+                for (pn, ps) in proxies {
+                    if pn == target_node {
+                        node_current_ip = ps;
+                        matched_node_in_active = true;
+                        break;
+                    }
                 }
             }
         }
@@ -1086,10 +1557,243 @@ pub fn inspect_clash_status(clash_cfg: &ClashSyncConfig) -> ClashStatusInfo {
         active_profile_file,
         node_name: clash_cfg.node_name.clone(),
         node_current_ip,
+        matched_node_in_active,
         available_nodes,
+        available_node_details,
+        other_profile_ip_matches,
         local_profiles,
         detected_direct_port,
         detected_mixed_port,
+        detected_node_probe_port,
+    }
+}
+
+/// Match a Clash proxy node in the active profile whose `server` equals `vm_ip`.
+/// Never guesses an unrelated node if no IP match exists.
+pub fn match_node_by_vm_ip(clash_cfg: &ClashSyncConfig, vm_ip: &str) -> NodeMatchOutcome {
+    let ip = vm_ip.trim();
+    if ip.is_empty() {
+        return NodeMatchOutcome {
+            matched: false,
+            node_name: String::new(),
+            matched_count: 0,
+            other_profiles: Vec::new(),
+            message: "尚未获取到 VM 公网 IP，无法按 IP 匹配 Clash 节点".into(),
+        };
+    }
+
+    let status = inspect_clash_status_for_vm(clash_cfg, ip);
+    if !status.verge_found {
+        return NodeMatchOutcome {
+            matched: false,
+            node_name: String::new(),
+            matched_count: 0,
+            other_profiles: Vec::new(),
+            message: "未检测到 Clash Verge 配置目录".into(),
+        };
+    }
+
+    let matches: Vec<&ClashNodeInfo> = status
+        .available_node_details
+        .iter()
+        .filter(|n| n.server.trim() == ip)
+        .collect();
+
+    if let Some(first) = matches.first() {
+        let count = matches.len();
+        let msg = if count > 1 {
+            format!(
+                "已按 VM IP ({}) 自动匹配 Clash 节点 {}（同配置共 {} 个同 IP 节点，换 IP 时将自动联动更新）",
+                ip, first.name, count
+            )
+        } else {
+            format!("已按 VM IP ({}) 自动匹配 Clash 节点: {}", ip, first.name)
+        };
+        return NodeMatchOutcome {
+            matched: true,
+            node_name: first.name.clone(),
+            matched_count: count,
+            other_profiles: status.other_profile_ip_matches,
+            message: msg,
+        };
+    }
+
+    let msg = if !status.other_profile_ip_matches.is_empty() {
+        format!(
+            "当前活跃配置中未找到 IP 为 {} 的节点（但在配置「{}」中发现了匹配节点）",
+            ip,
+            status.other_profile_ip_matches.join("、")
+        )
+    } else {
+        format!(
+            "未在 Clash 配置中找到 IP 为 {} 的节点（若节点填的是旧 IP，请下拉选中后点同步；若未导入请先导入）",
+            ip
+        )
+    };
+
+    NodeMatchOutcome {
+        matched: false,
+        node_name: String::new(),
+        matched_count: 0,
+        other_profiles: status.other_profile_ip_matches,
+        message: msg,
+    }
+}
+
+/// Detect or inject a dedicated Clash mixed listener (`azureip-guard-probe`) pinned exclusively
+/// to the configured Azure proxy node, allowing node-specific local proxy probing independent
+/// of Clash's main proxy group selection.
+pub fn ensure_node_probe_listener(clash_cfg: &ClashSyncConfig) -> Result<DirectPortOutcome, String> {
+    let target_node = clash_cfg.node_name.trim();
+    if target_node.is_empty() {
+        return Err("尚未匹配或选择 Clash 目标节点，请先在「Clash」页确认目标节点".into());
+    }
+    let verge_dir = PathBuf::from(&clash_cfg.verge_dir);
+    if !verge_dir.is_dir() {
+        return Err(format!("未找到 Clash Verge 目录: {}", verge_dir.display()));
+    }
+    let runtime_yaml = verge_dir.join("clash-verge.yaml");
+    if !runtime_yaml.is_file() {
+        return Err("未找到 Clash 运行配置 clash-verge.yaml，请先启动 Clash Verge Rev".into());
+    }
+
+    let status = inspect_clash_status(clash_cfg);
+    let runtime_content = fs::read_to_string(&runtime_yaml)
+        .map_err(|e| format!("读取 clash-verge.yaml 失败: {}", e))?;
+
+    // Safety check: target_node MUST exist in clash-verge.yaml proxies before injecting,
+    // otherwise Mihomo will reject the reload with `proxy not found`.
+    let runtime_proxies = extract_proxies_from_yaml(&runtime_content);
+    if !runtime_proxies.iter().any(|(n, _)| n == target_node) {
+        return Err(format!(
+            "当前 Clash 运行配置中不存在节点「{}」，无法注入专用判定端口",
+            target_node
+        ));
+    }
+
+    // 1. Check if a listener targeting this exact node already exists and is reachable
+    if let Some((existing_port, _name, existing_proxy)) =
+        detect_listener_port_for_proxy(&runtime_content, target_node, Some("azureip-guard-probe"))
+    {
+        if existing_proxy == target_node {
+            let proxy_url = format!("http://127.0.0.1:{}", existing_port);
+            if is_proxy_reachable(&proxy_url) {
+                return Ok(DirectPortOutcome {
+                    port: existing_port,
+                    proxy_url,
+                    injected: false,
+                    reloaded: false,
+                    message: format!(
+                        "已复用节点「{}」的专用判定端口 127.0.0.1:{}",
+                        target_node, existing_port
+                    ),
+                });
+            }
+            if status.mihomo_running {
+                let _ = reload_runtime_payload(clash_cfg, &runtime_yaml, &runtime_content);
+                for _ in 0..10 {
+                    if is_proxy_reachable(&proxy_url) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+            return Ok(DirectPortOutcome {
+                port: existing_port,
+                proxy_url,
+                injected: false,
+                reloaded: status.mihomo_running,
+                message: format!(
+                    "已启用节点「{}」的专用判定端口 127.0.0.1:{}",
+                    target_node, existing_port
+                ),
+            });
+        }
+    }
+
+    // 2. Choose a free port (or reuse azureip-guard-probe's existing port when updating its target node)
+    let mut used_ports = collect_ports_in_yaml(&runtime_content);
+    if let Ok(cfg_yaml) = fs::read_to_string(verge_dir.join("config.yaml")) {
+        for p in collect_ports_in_yaml(&cfg_yaml) {
+            if !used_ports.contains(&p) {
+                used_ports.push(p);
+            }
+        }
+    }
+    let candidate_port = choose_free_probe_port(&used_ports)
+        .ok_or_else(|| "无法在本机分配空闲的节点专用判定端口".to_string())?;
+
+    let (updated_runtime, changed_runtime, effective_port) = upsert_named_listener_in_yaml(
+        &runtime_content,
+        "azureip-guard-probe",
+        candidate_port,
+        target_node,
+    );
+    if changed_runtime {
+        atomic_write_no_backup(&runtime_yaml, &updated_runtime)?;
+    }
+
+    // Also persist into active profile ONLY if active profile contains target_node
+    if !status.active_profile_file.is_empty() {
+        let active_path = verge_dir.join("profiles").join(&status.active_profile_file);
+        if active_path.is_file() {
+            if let Ok(pcontent) = fs::read_to_string(&active_path) {
+                let p_proxies = extract_proxies_from_yaml(&pcontent);
+                if p_proxies.iter().any(|(n, _)| n == target_node) {
+                    let (updated_prof, changed_prof, _) = upsert_named_listener_in_yaml(
+                        &pcontent,
+                        "azureip-guard-probe",
+                        effective_port,
+                        target_node,
+                    );
+                    if changed_prof {
+                        let _ = atomic_write_no_backup(&active_path, &updated_prof);
+                    }
+                }
+            }
+        }
+    }
+
+    let proxy_url = format!("http://127.0.0.1:{}", effective_port);
+    let mut reloaded = false;
+    if status.mihomo_running {
+        reload_runtime_payload(clash_cfg, &runtime_yaml, &updated_runtime)?;
+        reloaded = true;
+        for _ in 0..12 {
+            if is_proxy_reachable(&proxy_url) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    if reloaded && is_proxy_reachable(&proxy_url) {
+        Ok(DirectPortOutcome {
+            port: effective_port,
+            proxy_url,
+            injected: true,
+            reloaded: true,
+            message: format!(
+                "已为节点「{}」注入专用判定端口 127.0.0.1:{} 并热重载生效",
+                target_node, effective_port
+            ),
+        })
+    } else if !status.mihomo_running {
+        Ok(DirectPortOutcome {
+            port: effective_port,
+            proxy_url,
+            injected: true,
+            reloaded: false,
+            message: format!(
+                "已为节点「{}」写入专用判定端口 127.0.0.1:{}，启动 Clash 后生效",
+                target_node, effective_port
+            ),
+        })
+    } else {
+        Err(format!(
+            "已注入专用判定端口 127.0.0.1:{} 并热重载，但端口暂未响应",
+            effective_port
+        ))
     }
 }
 
@@ -1444,7 +2148,16 @@ fn probe_via_proxy_port(cfg: &AppConfig, checked_at: &str) -> ProbeResult {
     }
 }
 
+#[allow(dead_code)]
 pub fn sync_clash_ip(clash_cfg: &ClashSyncConfig, new_ip: &str) -> ClashSyncResult {
+    sync_clash_ip_with_old(clash_cfg, new_ip, None)
+}
+
+pub fn sync_clash_ip_with_old(
+    clash_cfg: &ClashSyncConfig,
+    new_ip: &str,
+    old_ip_hint: Option<&str>,
+) -> ClashSyncResult {
     let ip = new_ip.trim();
     if ip.is_empty() {
         return ClashSyncResult {
@@ -1453,6 +2166,20 @@ pub fn sync_clash_ip(clash_cfg: &ClashSyncConfig, new_ip: &str) -> ClashSyncResu
             reloaded: false,
             closed_connections: false,
             message: "新 IP 为空，无法同步 Clash".into(),
+        };
+    }
+
+    let target_node = clash_cfg.node_name.trim();
+    let valid_old_hint = old_ip_hint
+        .map(str::trim)
+        .filter(|s| is_valid_public_ipv4(s));
+    if target_node.is_empty() && (!clash_cfg.sync_same_ip_nodes || valid_old_hint.is_none()) {
+        return ClashSyncResult {
+            ok: false,
+            updated_files: Vec::new(),
+            reloaded: false,
+            closed_connections: false,
+            message: "尚未匹配或选择 Clash 目标节点，已跳过同步".into(),
         };
     }
 
@@ -1468,17 +2195,41 @@ pub fn sync_clash_ip(clash_cfg: &ClashSyncConfig, new_ip: &str) -> ClashSyncResu
     }
 
     let status = inspect_clash_status(clash_cfg);
-    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    // Determine effective old public IPv4 for sibling same-IP matching
+    let sibling_ip_opt: Option<String> = if clash_cfg.sync_same_ip_nodes {
+        valid_old_hint
+            .map(str::to_string)
+            .or_else(|| {
+                if is_valid_public_ipv4(&status.node_current_ip) {
+                    Some(status.node_current_ip.clone())
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
 
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
     for prof in &status.local_profiles {
-        if !prof.has_target_node {
+        let prof_path = verge_dir.join("profiles").join(&prof.file);
+        let has_sibling_ip = if !prof.has_target_node {
+            if let Some(ref sip) = sibling_ip_opt {
+                fs::read_to_string(&prof_path)
+                    .ok()
+                    .map(|c| extract_proxies_from_yaml(&c).iter().any(|(_, s)| s == sip))
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !prof.has_target_node && !has_sibling_ip {
             continue;
         }
         if prof.is_current || clash_cfg.sync_extra_profiles {
-            targets.push((
-                format!("{} ({})", prof.name, prof.file),
-                verge_dir.join("profiles").join(&prof.file),
-            ));
+            targets.push((format!("{} ({})", prof.name, prof.file), prof_path));
         }
     }
 
@@ -1493,17 +2244,23 @@ pub fn sync_clash_ip(clash_cfg: &ClashSyncConfig, new_ip: &str) -> ClashSyncResu
             updated_files: Vec::new(),
             reloaded: false,
             closed_connections: false,
-            message: format!("未在 Clash 本地配置中找到节点 {}", clash_cfg.node_name),
+            message: format!("未在 Clash 本地配置中找到节点 {}", target_node),
         };
     }
 
     let mut updated_files = Vec::new();
+    let mut all_updated_nodes: Vec<String> = Vec::new();
     let mut errors = Vec::new();
 
     for (label, path) in &targets {
         match fs::read_to_string(path) {
-            Ok(content) => match replace_node_server_in_yaml(&content, &clash_cfg.node_name, ip) {
-                Ok((new_content, _old, changed)) => {
+            Ok(content) => match replace_nodes_server_in_yaml(
+                &content,
+                target_node,
+                sibling_ip_opt.as_deref(),
+                ip,
+            ) {
+                Ok((new_content, _old, names, changed)) => {
                     if changed {
                         if let Err(e) = atomic_write_no_backup(path, &new_content) {
                             errors.push(format!("{}: {}", label, e));
@@ -1511,6 +2268,11 @@ pub fn sync_clash_ip(clash_cfg: &ClashSyncConfig, new_ip: &str) -> ClashSyncResu
                         }
                     }
                     updated_files.push(label.clone());
+                    for n in names {
+                        if !all_updated_nodes.contains(&n) {
+                            all_updated_nodes.push(n);
+                        }
+                    }
                 }
                 Err(e) => {
                     // Only report error for active profile or runtime yaml
@@ -1534,43 +2296,23 @@ pub fn sync_clash_ip(clash_cfg: &ClashSyncConfig, new_ip: &str) -> ClashSyncResu
     }
 
     // Trigger Mihomo hot-reload via named pipe / HTTP controller.
-    // Use inline `payload` first because Clash Verge Rev Service Mode restricts `path`
-    // to SYSTEM-owned ProgramData SAFE_PATHS. Fall back to `path` if needed.
     let mut reloaded = false;
     let mut reload_err = String::new();
     if runtime_yaml.is_file() {
         let runtime_content = fs::read_to_string(&runtime_yaml).unwrap_or_default();
-        let req_body = if !runtime_content.trim().is_empty() {
-            serde_json::json!({
-                "path": "",
-                "payload": runtime_content
-            })
-            .to_string()
-        } else {
-            serde_json::json!({
-                "path": runtime_yaml.to_string_lossy().to_string(),
-                "payload": ""
-            })
-            .to_string()
-        };
-
-        match controller_request(clash_cfg, "PUT", "/configs?force=true", Some(&req_body), 12) {
-            Ok(resp) if (200..300).contains(&resp.status_code) => {
-                reloaded = true;
-            }
-            Ok(resp) => {
-                reload_err = format!("热重载返回 HTTP {}: {}", resp.status_code, resp.body);
-            }
-            Err(e) => {
-                reload_err = e;
-            }
+        match reload_runtime_payload(clash_cfg, &runtime_yaml, &runtime_content) {
+            Ok(()) => reloaded = true,
+            Err(e) => reload_err = e,
         }
     }
 
     let mut closed_connections = false;
     if reloaded && clash_cfg.close_stale_connections {
-        // Selectively close only connections routed through the replaced node,
-        // avoiding disruption to DIRECT / campus / other proxy sessions.
+        // Selectively close only connections routed through the replaced node(s),
+        // avoiding disruption to DIRECT / other proxy sessions.
+        if all_updated_nodes.is_empty() && !target_node.is_empty() {
+            all_updated_nodes.push(target_node.to_string());
+        }
         if let Ok(resp) = controller_request(clash_cfg, "GET", "/connections", None, 5) {
             if resp.status_code == 200 {
                 if let Ok(v) = serde_json::from_str::<Value>(&resp.body) {
@@ -1580,8 +2322,11 @@ pub fn sync_clash_ip(clash_cfg: &ClashSyncConfig, new_ip: &str) -> ClashSyncResu
                             let uses_node = conn["chains"]
                                 .as_array()
                                 .map(|arr| {
-                                    arr.iter()
-                                        .any(|c| c.as_str() == Some(clash_cfg.node_name.as_str()))
+                                    arr.iter().any(|c| {
+                                        c.as_str()
+                                            .map(|s| all_updated_nodes.iter().any(|n| n == s))
+                                            .unwrap_or(false)
+                                    })
                                 })
                                 .unwrap_or(false);
                             if uses_node {
@@ -1602,12 +2347,20 @@ pub fn sync_clash_ip(clash_cfg: &ClashSyncConfig, new_ip: &str) -> ClashSyncResu
         }
     }
 
+    let nodes_desc = if all_updated_nodes.len() > 1 {
+        format!("{} 个同 IP 节点: {}", all_updated_nodes.len(), all_updated_nodes.join("、"))
+    } else if let Some(first) = all_updated_nodes.first() {
+        first.clone()
+    } else {
+        target_node.to_string()
+    };
+
     let ok = errors.is_empty() && reloaded;
     let msg = if ok {
         format!(
             "已更新 {} 个配置并热重载 Clash ({} -> {})",
             updated_files.len(),
-            clash_cfg.node_name,
+            nodes_desc,
             ip
         )
     } else if !reloaded {
@@ -1689,6 +2442,51 @@ mod tests {
         let (out4, chg4) = inject_direct_listener_in_yaml(has_dir, 17889);
         assert!(!chg4);
         assert_eq!(out4, has_dir);
+    }
+
+    #[test]
+    fn test_replace_same_ip_sibling_nodes_preserves_other_ips() {
+        let sample = "proxies:\n  - name: JP-VLESS\n    type: vless\n    server: 203.0.113.10\n    port: 443\n  - name: JP-Hy2\n    type: hysteria2\n    server: 203.0.113.10\n    port: 8443\n  - name: Other-IP\n    type: ss\n    server: 198.51.100.20\n    port: 8388\n  - name: Domain-Node\n    type: vless\n    server: example.com\n    port: 443\n";
+        let (out, old, names, changed) =
+            replace_nodes_server_in_yaml(sample, "JP-VLESS", Some("203.0.113.10"), "203.0.113.99")
+                .unwrap();
+        assert_eq!(old, "203.0.113.10");
+        assert!(changed);
+        assert_eq!(names, vec!["JP-VLESS".to_string(), "JP-Hy2".to_string()]);
+        assert_eq!(out.matches("server: 203.0.113.99").count(), 2);
+        assert!(out.contains("server: 198.51.100.20"));
+        assert!(out.contains("server: example.com"));
+    }
+
+    #[test]
+    fn test_upsert_node_probe_listener_creates_and_updates_in_place() {
+        let base = "mixed-port: 7897\nlisteners:\n- name: azureip-guard-direct\n  type: mixed\n  listen: 127.0.0.1\n  port: 7889\n  proxy: DIRECT\nproxies: []\n";
+        let (out1, chg1, p1) =
+            upsert_named_listener_in_yaml(base, "azureip-guard-probe", 17888, "JP-VLESS");
+        assert!(chg1);
+        assert_eq!(p1, 17888);
+        assert_eq!(
+            detect_listener_port_for_proxy(&out1, "JP-VLESS", Some("azureip-guard-probe")),
+            Some((17888, "azureip-guard-probe".into(), "JP-VLESS".into()))
+        );
+
+        // Idempotent when same node
+        let (out_same, chg_same, p_same) =
+            upsert_named_listener_in_yaml(&out1, "azureip-guard-probe", 17894, "JP-VLESS");
+        assert!(!chg_same);
+        assert_eq!(p_same, 17888);
+        assert_eq!(out_same, out1);
+
+        // Node name changes -> updates `proxy:` in-place keeping port 17888 with zero duplicate listener
+        let (out2, chg2, p2) =
+            upsert_named_listener_in_yaml(&out1, "azureip-guard-probe", 17894, "JP-Hy2");
+        assert!(chg2);
+        assert_eq!(p2, 17888);
+        assert_eq!(out2.matches("name: azureip-guard-probe").count(), 1);
+        assert_eq!(
+            detect_listener_port_for_proxy(&out2, "JP-Hy2", Some("azureip-guard-probe")),
+            Some((17888, "azureip-guard-probe".into(), "JP-Hy2".into()))
+        );
     }
 
     #[test]

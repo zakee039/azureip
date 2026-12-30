@@ -24,6 +24,7 @@ interface ClashSyncConfig {
   verge_dir: string;
   node_name: string;
   sync_extra_profiles: boolean;
+  sync_same_ip_nodes: boolean;
   reload_via_pipe: boolean;
   close_stale_connections: boolean;
   http_controller_url: string;
@@ -150,6 +151,11 @@ interface ClashProfileItem {
   node_ip: string;
 }
 
+interface ClashNodeInfo {
+  name: string;
+  server: string;
+}
+
 interface ClashStatusInfo {
   verge_dir: string;
   verge_found: boolean;
@@ -160,10 +166,14 @@ interface ClashStatusInfo {
   active_profile_file: string;
   node_name: string;
   node_current_ip: string;
+  matched_node_in_active: boolean;
   available_nodes: string[];
+  available_node_details: ClashNodeInfo[];
+  other_profile_ip_matches: string[];
   local_profiles: ClashProfileItem[];
   detected_direct_port: number | null;
   detected_mixed_port: number | null;
+  detected_node_probe_port: number | null;
 }
 
 interface DirectPortOutcome {
@@ -171,6 +181,14 @@ interface DirectPortOutcome {
   proxy_url: string;
   injected: boolean;
   reloaded: boolean;
+  message: string;
+}
+
+interface NodeMatchOutcome {
+  matched: boolean;
+  node_name: string;
+  matched_count: number;
+  other_profiles: string[];
   message: string;
 }
 
@@ -274,12 +292,16 @@ const ui = {
   loadingOrphans: false,
   loggingIn: false,
   testingProxy: false,
+  injectingProbe: false,
   proxyTestOk: null as boolean | null,
   proxyTestMsg: "",
   testingDirect: false,
   injectingDirect: false,
   directTestOk: null as boolean | null,
   directTestMsg: "",
+  matchingNode: false,
+  clashMatchOk: null as boolean | null,
+  clashMatchMsg: "",
   refreshingAll: false,
   checkingGuardUpdate: false,
   guardUpdateResult: null as UpdateCheckResult | null,
@@ -430,6 +452,7 @@ function syncDraftFromDom() {
     const nn = val("inp-clash-node");
     if (nn !== undefined) ui.draft.clash.node_name = nn.trim();
     ui.draft.clash.sync_extra_profiles = chk("chk-sync-extra", ui.draft.clash.sync_extra_profiles);
+    ui.draft.clash.sync_same_ip_nodes = chk("chk-sync-same-ip", ui.draft.clash.sync_same_ip_nodes);
     ui.draft.clash.reload_via_pipe = chk("chk-reload-pipe", ui.draft.clash.reload_via_pipe);
     ui.draft.clash.close_stale_connections = chk("chk-close-conns", ui.draft.clash.close_stale_connections);
     const cu = val("inp-http-ctrl");
@@ -973,6 +996,53 @@ async function doTestDirectProxy() {
   }
 }
 
+async function doInjectNodeProbePort() {
+  if (ui.injectingProbe) return;
+  syncDraftFromDom();
+  ui.injectingProbe = true;
+  ui.proxyTestOk = null;
+  ui.proxyTestMsg = "正在为当前 Azure 节点注入 Clash 专用判定端口...";
+  render();
+  try {
+    const out = await invoke<DirectPortOutcome>("ensure_clash_node_probe_port");
+    ui.proxyTestOk = true;
+    ui.proxyTestMsg = out.message;
+    showNotice(out.message);
+    await refreshDashboard(false, true);
+  } catch (e) {
+    const err = `注入专用判定端口失败: ${String(e)}`;
+    ui.proxyTestOk = false;
+    ui.proxyTestMsg = err;
+    showNotice(err);
+  } finally {
+    ui.injectingProbe = false;
+    render();
+  }
+}
+
+async function doMatchClashNode() {
+  if (ui.matchingNode) return;
+  ui.matchingNode = true;
+  ui.clashMatchOk = null;
+  ui.clashMatchMsg = "正在按 VM 公网 IP 扫描 Clash 节点...";
+  render();
+  try {
+    const res = await invoke<NodeMatchOutcome>("match_clash_node_by_vm_ip");
+    ui.clashMatchOk = res.matched;
+    ui.clashMatchMsg = res.message;
+    showNotice(res.message);
+    await refreshDashboard(false, true);
+  } catch (e) {
+    const err = `匹配失败: ${String(e)}`;
+    ui.clashMatchOk = false;
+    ui.clashMatchMsg = err;
+    showNotice(err);
+  } finally {
+    ui.matchingNode = false;
+    render();
+  }
+}
+
 async function doInjectDirectPort() {
   if (ui.injectingDirect) return;
   syncDraftFromDom();
@@ -1059,6 +1129,7 @@ function renderStatusBadge(snap: DashboardSnapshot): string {
 function renderWatchdogChip(wd: WatchdogStatus): string {
   if (wd.state === "off") return `<span class="chip dim" id="wd-chip">已关闭</span>`;
   if (wd.state === "unconfigured") return `<span class="chip warn" id="wd-chip">待授权/选VM</span>`;
+  if (wd.state === "unconfigured_clash") return `<span class="chip warn" id="wd-chip">待选 Clash 节点</span>`;
   if (wd.state === "probing") return `<span class="chip" id="wd-chip">探测中...</span>`;
   if (wd.state === "retrying") return `<span class="chip warn" id="wd-chip">异常·复检中</span>`;
   if (wd.state === "swapping") return `<span class="chip warn" id="wd-chip">正在换 IP...</span>`;
@@ -1297,8 +1368,12 @@ function renderGuideBar(snap: DashboardSnapshot): string {
   const stepAz = snap.az_cli.installed && snap.az_account.logged_in;
   const stepVm = Boolean(snap.config.azure_target.vm_name && snap.config.azure_target.resource_group);
   const stepWd = snap.watchdog.interval_min > 0 || snap.watchdog.auto_rotate_hours > 0;
+  const vmIp = snap.config.azure_target.last_known_ip;
   const stepClash =
-    snap.clash.verge_found && snap.clash.mihomo_running && Boolean(snap.clash.node_current_ip);
+    snap.clash.verge_found &&
+    snap.clash.mihomo_running &&
+    snap.clash.matched_node_in_active &&
+    (!vmIp || snap.clash.node_current_ip === vmIp);
 
   const steps = [
     { id: "guide-az", label: "Azure登录", done: stepAz, tip: "前往 CLI 模块安装并登录 Azure 账号" },
@@ -1353,6 +1428,8 @@ function renderHome(snap: DashboardSnapshot): string {
     clashBadge = `<span class="chip bad">未找到目录</span>`;
   } else if (!snap.clash.mihomo_running) {
     clashBadge = `<span class="chip warn">内核未运行</span>`;
+  } else if (!snap.clash.matched_node_in_active) {
+    clashBadge = `<span class="chip warn">未匹配</span>`;
   } else if (target.last_known_ip && clashIp && target.last_known_ip !== clashIp) {
     clashBadge = `<span class="chip warn">待同步</span>`;
   } else if (clashIp) {
@@ -1669,9 +1746,10 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
           <small>通过下方配置的本地代理端口请求 Google 204 判断 HTTP 204 状态码。</small>
         </div>
         <div class="field-group" style="margin-top:8px">
-          <label class="field-label">本地代理端口</label>
+          <label class="field-label">节点专用代理判定端口</label>
           <div class="kv-row">
-            <input class="mono-input" id="inp-probe-proxy" value="${esc(d.probe_proxy_url)}" placeholder="自动识别 Clash 混合端口（如 http://127.0.0.1:7897）" />
+            <input class="mono-input" id="inp-probe-proxy" value="${esc(d.probe_proxy_url)}" placeholder="自动为 Azure 节点注入专用监听端口" />
+            <button class="small-btn" id="btn-inject-probe" title="向 Clash 注入仅指向当前 Azure 节点的专用判定端口并热重载" ${ui.injectingProbe || !snap.clash.matched_node_in_active ? "disabled" : ""}>${ui.injectingProbe ? "注入中" : "专用端口"}</button>
             <button class="small-btn ghost" id="btn-test-proxy-port" ${ui.testingProxy ? "disabled" : ""}>${ui.testingProxy ? "测试中" : "测通"}</button>
           </div>
           ${
@@ -1679,6 +1757,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
               ? `<div class="inline-status ${ui.proxyTestOk === false ? "bad" : ""}">${esc(ui.proxyTestMsg)}</div>`
               : ""
           }
+          <span class="field-hint">可注入专用于当前 Azure 节点的 Clash 监听端口，即使主界面切到其它节点也能独立准确判定连通性。</span>
         </div>
         <div class="field-grid-2">
           <div class="field-group">
@@ -2012,7 +2091,19 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
     `;
   } else if (ui.tab === "clash") {
     const c = snap.clash;
+    const vmIp = snap.config.azure_target.last_known_ip;
     const matchedProfiles = c.local_profiles.filter((p) => p.has_target_node);
+    const nodeDetails =
+      c.available_node_details && c.available_node_details.length > 0
+        ? [...c.available_node_details].sort((a, b) => {
+            const am = vmIp && a.server === vmIp ? 0 : 1;
+            const bm = vmIp && b.server === vmIp ? 0 : 1;
+            return am - bm;
+          })
+        : c.available_nodes.map((n) => ({ name: n, server: "" }));
+    const hasSelectedInList = nodeDetails.some((n) => n.name === d.clash.node_name);
+    const sameIpCount = vmIp ? nodeDetails.filter((n) => n.server === vmIp).length : 0;
+
     body = `
       <section class="card">
         <div class="card-head">
@@ -2021,7 +2112,12 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
         </div>
         <div class="info-kv"><span class="k">活跃配置</span><span class="v">${esc(c.active_profile_name || "未识别")} (${esc(c.active_profile_file || "-")})</span></div>
         <div class="info-kv"><span class="k">命名管道</span><span class="v" title="${esc(c.pipe_name)}">${esc(c.pipe_name ? "已自动发现" : "未发现")}</span></div>
-        <div class="info-kv"><span class="k">当前节点 IP</span><span class="v">${esc(c.node_current_ip || "未找到节点")}</span></div>
+        <div class="info-kv"><span class="k">当前节点 IP</span><span class="v">${esc(c.matched_node_in_active ? c.node_current_ip : "未匹配节点")}</span></div>
+        ${
+          c.detected_node_probe_port
+            ? `<div class="info-kv"><span class="k">节点专用端口</span><span class="v">127.0.0.1:${c.detected_node_probe_port}</span></div>`
+            : ""
+        }
         <div class="toggle-line" style="margin-top:4px">
           <div>
             <b>换 IP 后自动同步并热重载 Clash</b>
@@ -2035,24 +2131,42 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
       </section>
 
       <section class="card">
-        <div class="card-head"><span class="card-title">节点与同步配置</span></div>
+        <div class="card-head">
+          <span class="card-title">节点与同步配置</span>
+          <button class="small-btn ghost" id="btn-match-clash-node" ${ui.matchingNode || !vmIp ? "disabled" : ""} title="按当前 VM 公网 IP 自动匹配 Clash 节点">${ui.matchingNode ? "匹配中..." : "按 VM IP 匹配"}</button>
+        </div>
         <div class="field-group">
           <label class="field-label">目标节点名称</label>
           ${
-            c.available_nodes.length > 0
+            nodeDetails.length > 0
               ? `
             <select class="select-input" id="sel-clash-node" style="margin-bottom:6px">
-              ${c.available_nodes
-                .map(
-                  (n) =>
-                    `<option value="${esc(n)}" ${n === d.clash.node_name ? "selected" : ""}>${esc(n)}</option>`
-                )
+              ${!hasSelectedInList ? `<option value="" selected>-- 请选择目标 Azure 节点 --</option>` : ""}
+              ${nodeDetails
+                .map((n) => {
+                  const isVmMatch = Boolean(vmIp && n.server === vmIp);
+                  const label = n.server
+                    ? `${isVmMatch ? "★ 匹配 · " : ""}${n.name} (${n.server})`
+                    : n.name;
+                  return `<option value="${esc(n.name)}" ${n.name === d.clash.node_name ? "selected" : ""}>${esc(label)}</option>`;
+                })
                 .join("")}
             </select>
           `
               : ""
           }
-          <input class="text-input" id="inp-clash-node" value="${esc(d.clash.node_name)}" placeholder="输入 Clash 节点名称" />
+          <input class="text-input" id="inp-clash-node" value="${esc(d.clash.node_name)}" placeholder="输入或从上方选择 Clash 节点名称" />
+          ${
+            ui.clashMatchMsg
+              ? `<div class="inline-status ${ui.clashMatchOk === false ? "bad" : ""}">${esc(ui.clashMatchMsg)}</div>`
+              : !c.matched_node_in_active && c.other_profile_ip_matches.length > 0
+              ? `<span class="field-hint" style="color:var(--warn-fg)">当前活跃配置未找到同 IP 节点，但在配置「${esc(c.other_profile_ip_matches.join("、"))}」中发现了匹配节点。</span>`
+              : !c.matched_node_in_active && vmIp
+              ? `<span class="field-hint">未匹配到 IP 为 ${esc(vmIp)} 的节点：若节点填的是旧 IP，请下拉选中并点「立即同步测试」；若尚未导入，导入后点右上角「按 VM IP 匹配」。</span>`
+              : sameIpCount > 1
+              ? `<span class="field-hint">当前配置共有 ${sameIpCount} 个与 VM 同 IP 的节点，开启下方同 IP 联动后换 IP 时会一并更新。</span>`
+              : ""
+          }
         </div>
         <div class="field-group">
           <label class="field-label">Clash Verge 配置目录</label>
@@ -2060,6 +2174,16 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
             <input class="mono-input" id="inp-verge-dir" value="${esc(d.clash.verge_dir)}" />
             <button class="small-btn ghost" id="btn-open-clash-dir">打开</button>
           </div>
+        </div>
+        <div class="toggle-line">
+          <div>
+            <b>同时更新同配置中 IP 相同的其他节点</b>
+            <small>同一台 Azure 搭建多协议节点（如 VLESS + Hy2）时一并替换</small>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chk-sync-same-ip" ${d.clash.sync_same_ip_nodes !== false ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
         </div>
         <div class="toggle-line">
           <div>
@@ -2548,9 +2672,11 @@ function bindEvents() {
   on("btn-az-login-device", () => void doAzLoginDeviceCode());
   on("btn-az-logout", () => void doAzLogout());
   on("btn-load-subs", () => void doLoadSubscriptions());
+  on("btn-inject-probe", () => void doInjectNodeProbePort());
   on("btn-test-proxy-port", () => void doTestProxyPort());
   on("btn-inject-direct", () => void doInjectDirectPort());
   on("btn-test-direct", () => void doTestDirectProxy());
+  on("btn-match-clash-node", () => void doMatchClashNode());
   on("btn-save-settings", () => void saveCurrentSettings());
   on("btn-scan-vms", () => void doScanVms());
   on("btn-refresh-vm-net", () => void doRefreshTargetIp());

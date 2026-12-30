@@ -4,6 +4,37 @@
 
 ---
 
+## [v0.1.6] - 2026-12-30（按 VM IP 自动匹配 Clash 节点、同 IP 多节点同步与专用节点判定端口注入）
+
+### 1. 版本与范围
+- 版本号由 `0.1.5` 升级至 `0.1.6`（同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`）。
+- 全面升级 Clash 节点识别与连通性判定机制：杜绝无匹配节点时盲选无关机场节点，新增同 IP 多协议节点联动更新与专属 Azure 节点监听端口注入。
+
+### 2. 主要变更
+- **按 VM 公网 IP 自动匹配 Clash 节点与未匹配防呆（[clash.rs](src-tauri/src/clash.rs)、[lib.rs](src-tauri/src/lib.rs)、[main.ts](src/main.ts)）**：
+  - 移除首次启动时盲选第 1 个节点或模糊按名称猜测的旧逻辑；绑定 VM 或启动时按 `server == VM公网IP` 精确扫描当前活跃配置并自动绑定目标节点；
+  - 若当前活跃配置未匹配，不再乱选无关节点：自动扫描其余配置并在「Clash」页提示具体所在配置，同时在下拉框显示每个节点的 `server` 并将匹配节点置顶标注 `★ 匹配`，提供 **`按 VM IP 匹配`** 按钮；
+  - **首页指引与看门狗安全拦截**：首页 `Clash节点` 指引仅在节点存在于活跃配置且 IP 与 VM 一致时置绿；Clash 卡片未匹配时显示 `未匹配`；在 `Clash 节点延迟 API` 模式下若未匹配有效节点，自动守护停在 `待选 Clash 节点` 不盲测、不误换 IP。
+- **同 IP 多节点联动同步（[config.rs](src-tauri/src/config.rs)、[clash.rs](src-tauri/src/clash.rs)、[main.ts](src/main.ts)）**：
+  - 新增默认开启的 `sync_same_ip_nodes` 配置项（「同时更新同配置中 IP 相同的其他节点」）；
+  - 换 IP 时自动将同配置（及其他开启同步的配置）中 `server` 等于旧公网 IPv4 的全部同机节点（如同一台 Azure 上的 VLESS + Hysteria2）一并替换为新 IP，并选择性断开所有被更新节点的旧连接（仅匹配合法公网 IPv4，不误伤域名或内网节点）。
+- **注入专属 Azure 节点判定端口 `azureip-guard-probe`（[clash.rs](src-tauri/src/clash.rs)、[lib.rs](src-tauri/src/lib.rs)、[main.ts](src/main.ts)）**：
+  - 新增幂等监听更新器 `upsert_named_listener_in_yaml` 与 `ensure_node_probe_listener`：在确认目标节点存在于 `clash-verge.yaml` 后，分配空闲端口（优先 `17888 / 17894 / ...`）向 Clash 注入仅指向当前 Azure 节点的混合代理监听 `azureip-guard-probe` 并热重载；切换目标节点时原地更新其 `proxy:` 字段不产生重复监听；
+  - 启动及绑定匹配节点时自动为未配置专用端口的机器注入（已有自定义可达端口时保留用户原配置），并在「连通」页「节点专用代理判定端口」旁提供 **`专用端口`** 一键注入按钮。
+- **单元测试**：
+  - 新增 `test_replace_same_ip_sibling_nodes_preserves_other_ips` 与 `test_upsert_node_probe_listener_creates_and_updates_in_place`（全部 13/13 通过）。
+
+### 3. 涉及文件
+- `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`（版本号 `0.1.6`）
+- `src-tauri/src/config.rs`、`src-tauri/src/clash.rs`、`src-tauri/src/lib.rs`
+- `src/main.ts`、`README.md`、`CHANGELOG.md`
+
+### 4. 构建与发布
+- 通过 `tsc --noEmit && vite build`、`cargo test --offline`（13/13）及实机 Clash Verge 集成验证；
+- 构建 `AzureIP Guard_0.1.6_x64-setup.exe` 与 `azureip-guard.exe`，生成 `SHA256SUMS.txt`，推送 `main` 并发布 GitHub Release `v0.1.6`。
+
+---
+
 ## [v0.1.5] - 2026-12-30（Clash 直连端口自动注入与 MFA 租户自动识别重试）
 
 ### 1. 版本与范围
