@@ -174,11 +174,11 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            azure_direct_proxy: "http://127.0.0.1:7889".into(),
+            azure_direct_proxy: String::new(),
             azure_tenant: String::new(),
             probe_mode: "clash_node".into(),
             probe_url: "http://www.gstatic.com/generate_204".into(),
-            probe_proxy_url: "http://127.0.0.1:7888".into(),
+            probe_proxy_url: String::new(),
             probe_timeout_ms: 5000,
             baseline_check_enabled: true,
             baseline_url: "http://connect.rom.miui.com/generate_204".into(),

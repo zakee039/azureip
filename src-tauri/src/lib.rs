@@ -22,7 +22,7 @@ use azure::{
     AzureAccountInfo, AzureCliInfo, AzureSubscriptionItem, AzureVmItem, OrphanPipItem,
     VmNetworkInfo,
 };
-use clash::{ClashStatusInfo, ClashSyncResult, ProbeResult};
+use clash::{ClashStatusInfo, ClashSyncResult, DirectPortOutcome, ProbeResult};
 use config::{AppConfig, AzureTargetConfig, BillingConfig, BillingSnapshot, ClashSyncConfig, SwapHistoryItem};
 use updater::UpdateCheckResult;
 
@@ -222,6 +222,68 @@ fn open_or_focus_main_window(app: &AppHandle) {
     });
 }
 
+/// Ensure a working Clash `DIRECT` proxy port exists for Azure CLI & baseline checks.
+/// - Reuses the user's configured port if already reachable (zero edits).
+/// - Otherwise detects an existing Clash `DIRECT` listener or auto-injects one into Clash Verge Rev
+///   and hot-reloads Mihomo, then persists the port into config.
+/// - Falls back gracefully to system direct (`""`) when Clash is not running.
+fn ensure_direct_proxy_ready(app: &AppHandle, inner: &Arc<Mutex<SharedState>>) -> String {
+    let cfg = match inner.lock() {
+        Ok(g) => g.config.clone(),
+        Err(_) => return String::new(),
+    };
+
+    // Populate probe_proxy_url from Clash mixed-port on fresh installs when left empty
+    if cfg.probe_proxy_url.trim().is_empty() {
+        let st = clash::inspect_clash_status(&cfg.clash);
+        if let Some(mp) = st.detected_mixed_port {
+            let proxy = format!("http://127.0.0.1:{}", mp);
+            if let Ok(mut g) = inner.lock() {
+                if g.config.probe_proxy_url.trim().is_empty() {
+                    g.config.probe_proxy_url = proxy;
+                    let _ = config::save_config(&g.config);
+                }
+            }
+        }
+    }
+
+    let current = cfg.azure_direct_proxy.trim().to_string();
+    if !current.is_empty() && clash::is_proxy_reachable(&current) {
+        return current;
+    }
+
+    let status = clash::inspect_clash_status(&cfg.clash);
+    if status.verge_found && status.mihomo_running {
+        match clash::ensure_direct_listener(&cfg.clash) {
+            Ok(out) => {
+                let refreshed = clash::inspect_clash_status(&cfg.clash);
+                if let Ok(mut g) = inner.lock() {
+                    g.config.azure_direct_proxy = out.proxy_url.clone();
+                    let _ = config::save_config(&g.config);
+                    g.clash = refreshed;
+                }
+                push_log(inner, "INFO", &out.message);
+                emit_state_changed(app);
+                return out.proxy_url;
+            }
+            Err(e) => {
+                push_log(
+                    inner,
+                    "WARN",
+                    &format!("自动配置 Clash 直连端口失败（回退系统直连）: {}", e),
+                );
+                return String::new();
+            }
+        }
+    }
+
+    // Clash not running & configured local port unreachable -> fall back to system direct for this call
+    if !current.is_empty() && !clash::is_proxy_reachable(&current) {
+        return String::new();
+    }
+    current
+}
+
 fn execute_full_swap(
     app: &AppHandle,
     inner: &Arc<Mutex<SharedState>>,
@@ -236,10 +298,13 @@ fn execute_full_swap(
         return Err("当前已有换 IP 任务正在执行中".into());
     }
 
+    let effective_direct = ensure_direct_proxy_ready(app, inner);
     let cfg_snapshot = {
         let mut g = inner.lock().map_err(|_| "状态锁异常")?;
         g.watchdog_state = "swapping".into();
-        g.config.clone()
+        let mut c = g.config.clone();
+        c.azure_direct_proxy = effective_direct;
+        c
     };
     emit_state_changed(app);
 
@@ -634,10 +699,7 @@ async fn install_az_cli(app: AppHandle, state: State<'_, AppState>) -> Result<St
     let app_clone = app.clone();
 
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let proxy = {
-            let g = inner.lock().map_err(|_| "状态锁异常")?;
-            g.config.azure_direct_proxy.clone()
-        };
+        let proxy = ensure_direct_proxy_ready(&app_clone, &inner);
         let inner_p = inner.clone();
         let app_p = app_clone.clone();
         let out = azure::install_azure_cli(&proxy, move |msg| {
@@ -677,14 +739,15 @@ async fn az_login_browser(
     let inner = state.inner.clone();
     let active_pid = state.active_login_pid.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (proxy, eff_tenant) = {
+        let eff_tenant = {
             let mut g = inner.lock().map_err(|_| "状态锁异常")?;
             if let Some(ref t) = tenant {
                 g.config.azure_tenant = t.trim().to_string();
                 let _ = config::save_config(&g.config);
             }
-            (g.config.azure_direct_proxy.clone(), g.config.azure_tenant.clone())
+            g.config.azure_tenant.clone()
         };
+        let proxy = ensure_direct_proxy_ready(&app, &inner);
         push_log(
             &inner,
             "INFO",
@@ -694,7 +757,24 @@ async fn az_login_browser(
                 format!("正在拉起真实浏览器执行 az login --tenant {} ...", eff_tenant)
             },
         );
-        let acc = match azure::login_browser(&proxy, &eff_tenant, &active_pid) {
+        let inner_mfa = inner.clone();
+        let app_mfa = app.clone();
+        let acc = match azure::login_browser(&proxy, &eff_tenant, &active_pid, move |mfa_tid| {
+            push_log(
+                &inner_mfa,
+                "WARN",
+                &format!(
+                    "检测到租户 {} 要求 MFA 双重验证（AADSTS50076），已自动填入租户 ID 并重新拉起浏览器验证...",
+                    mfa_tid
+                ),
+            );
+            if let Ok(mut g) = inner_mfa.lock() {
+                g.config.azure_tenant = mfa_tid.to_string();
+                let _ = config::save_config(&g.config);
+            }
+            let _ = app_mfa.emit("az-mfa-tenant", mfa_tid);
+            emit_state_changed(&app_mfa);
+        }) {
             Ok(a) => a,
             Err(e) => {
                 push_log(&inner, "ERROR", &format!("浏览器登录失败: {}", e));
@@ -735,25 +815,49 @@ async fn az_login_device_code(
     let active_pid = state.active_login_pid.clone();
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (proxy, eff_tenant) = {
+        let eff_tenant = {
             let mut g = inner.lock().map_err(|_| "状态锁异常")?;
             if let Some(ref t) = tenant {
                 g.config.azure_tenant = t.trim().to_string();
                 let _ = config::save_config(&g.config);
             }
-            (g.config.azure_direct_proxy.clone(), g.config.azure_tenant.clone())
+            g.config.azure_tenant.clone()
         };
+        let proxy = ensure_direct_proxy_ready(&app_clone, &inner);
         push_log(&inner, "INFO", "正在获取 Azure 设备码登录凭据...");
         let inner_cb = inner.clone();
         let app_cb = app_clone.clone();
-        let acc = match azure::login_device_code(&proxy, &eff_tenant, &active_pid, move |notice| {
-            push_log(
-                &inner_cb,
-                "INFO",
-                &format!("设备码: {} — 请访问 {}", notice.code, notice.url),
-            );
-            let _ = app_cb.emit("az-device-code", &notice);
-        }) {
+        let inner_mfa = inner.clone();
+        let app_mfa = app_clone.clone();
+        let acc = match azure::login_device_code(
+            &proxy,
+            &eff_tenant,
+            &active_pid,
+            move |notice| {
+                push_log(
+                    &inner_cb,
+                    "INFO",
+                    &format!("设备码: {} — 请访问 {}", notice.code, notice.url),
+                );
+                let _ = app_cb.emit("az-device-code", &notice);
+            },
+            move |mfa_tid| {
+                push_log(
+                    &inner_mfa,
+                    "WARN",
+                    &format!(
+                        "检测到租户 {} 要求 MFA 双重验证（AADSTS50076），已自动填入租户 ID 并重新获取设备码...",
+                        mfa_tid
+                    ),
+                );
+                if let Ok(mut g) = inner_mfa.lock() {
+                    g.config.azure_tenant = mfa_tid.to_string();
+                    let _ = config::save_config(&g.config);
+                }
+                let _ = app_mfa.emit("az-mfa-tenant", mfa_tid);
+                emit_state_changed(&app_mfa);
+            },
+        ) {
             Ok(a) => a,
             Err(e) => {
                 push_log(&inner, "ERROR", &format!("设备码登录失败: {}", e));
@@ -1205,6 +1309,32 @@ async fn test_direct_proxy(state: State<'_, AppState>) -> Result<String, String>
     })
     .await
     .map_err(|e| format!("直连检测异常: {}", e))?
+}
+
+#[tauri::command]
+async fn ensure_clash_direct_port(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DirectPortOutcome, String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let clash_cfg = {
+            let g = inner.lock().map_err(|_| "状态锁异常")?;
+            g.config.clash.clone()
+        };
+        let out = clash::ensure_direct_listener(&clash_cfg)?;
+        let refreshed = clash::inspect_clash_status(&clash_cfg);
+        if let Ok(mut g) = inner.lock() {
+            g.config.azure_direct_proxy = out.proxy_url.clone();
+            let _ = config::save_config(&g.config);
+            g.clash = refreshed;
+        }
+        push_log(&inner, "INFO", &out.message);
+        emit_state_changed(&app);
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("注入直连端口异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1743,6 +1873,7 @@ pub fn run() {
             save_settings,
             test_proxy_port,
             test_direct_proxy,
+            ensure_clash_direct_port,
             toggle_autostart,
             create_desktop_shortcut,
             open_dir,
@@ -1829,15 +1960,11 @@ pub fn run() {
                 }
             }
 
-            // Initial async Azure CLI + account + billing/traffic probe on startup,
-            // plus low-frequency (30 min) periodic billing & traffic refresh.
+            // Initial async direct-port check/injection + Azure CLI + account + billing/traffic probe on startup
             let inner_boot = shared_setup.clone();
             let app_boot = app.handle().clone();
             thread::spawn(move || {
-                let proxy = inner_boot
-                    .lock()
-                    .map(|g| g.config.azure_direct_proxy.clone())
-                    .unwrap_or_default();
+                let proxy = ensure_direct_proxy_ready(&app_boot, &inner_boot);
                 let cli = azure::detect_azure_cli(&proxy);
                 let acc = if cli.installed {
                     azure::get_account(&proxy)

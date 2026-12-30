@@ -367,33 +367,109 @@ pub fn get_account(direct_proxy: &str) -> AzureAccountInfo {
     }
 }
 
-fn friendly_login_error(raw: &str) -> String {
-    if raw.contains("No subscriptions found for") {
+fn is_uuid_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract the tenant UUID when Azure CLI fails with MFA / interaction required (e.g. AADSTS50076 / AADSTS50079)
+/// and asks the user to run `az login --tenant TENANT_ID`.
+pub fn extract_mfa_required_tenant(output: &str) -> Option<String> {
+    let needs_tenant = output.contains("AADSTS50076")
+        || output.contains("AADSTS50079")
+        || output.contains("AADSTS53003")
+        || output.contains("Status_InteractionRequired")
+        || output.contains("az login --tenant")
+        || output.contains("Authentication failed against tenant");
+    if !needs_tenant {
+        return None;
+    }
+
+    const ARM_RESOURCE_APP_ID: &str = "797f4846-ba00-4fd7-ba43-dac1f8f63013";
+
+    // Strategy 1: "... against tenant <UUID> ..."
+    let lower = output.to_ascii_lowercase();
+    if let Some(pos) = lower.find("against tenant ") {
+        let rest = &output[pos + "against tenant ".len()..];
+        if let Some(tok) = rest.split_whitespace().next() {
+            let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            if is_uuid_str(clean) && !clean.eq_ignore_ascii_case(ARM_RESOURCE_APP_ID) {
+                return Some(clean.to_string());
+            }
+        }
+    }
+
+    // Strategy 2: Line(s) following `az login --tenant TENANT_ID`
+    let mut after_hint = false;
+    for line in output.lines() {
+        let t = line.trim();
+        if t.contains("az login --tenant") {
+            after_hint = true;
+            continue;
+        }
+        if after_hint && !t.is_empty() {
+            if let Some(tok) = t.split_whitespace().next() {
+                let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                if is_uuid_str(clean) && !clean.eq_ignore_ascii_case(ARM_RESOURCE_APP_ID) {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn friendly_login_error(full_output: &str, err_line: &str) -> String {
+    if full_output.contains("AADSTS50076")
+        || full_output.contains("AADSTS50079")
+        || full_output.contains("Status_InteractionRequired")
+    {
+        if let Some(tid) = extract_mfa_required_tenant(full_output) {
+            return format!(
+                "该账号租户 ({}) 要求完成 MFA 双重验证（AADSTS50076），已自动记录租户 ID，请重新登录并在浏览器中完成双重验证",
+                tid
+            );
+        }
+        return "该账号租户要求完成 MFA 双重验证（AADSTS50076），请在租户 ID 中填入对应租户后重新登录并完成验证".into();
+    }
+    if err_line.contains("No subscriptions found for") {
         format!(
             "{}（请确认登录了持有有效订阅的 Azure 账号；若订阅在特定目录，请在上方填写租户 ID 或目录域名后再登录）",
-            raw
+            err_line
         )
     } else {
-        raw.to_string()
+        err_line.to_string()
     }
 }
 
-pub fn login_browser(
+fn run_login_browser_once(
+    az_path: &str,
+    python_exe: &str,
     direct_proxy: &str,
     tenant: &str,
     active_pid: &Arc<Mutex<Option<u32>>>,
-) -> Result<AzureAccountInfo, String> {
-    let (az_path, python_exe) =
-        find_az_binaries().ok_or_else(|| "未检测到 Azure CLI，请先安装".to_string())?;
-
-    let mut owned_args: Vec<String> = vec!["login".into(), "--only-show-errors".into(), "-o".into(), "json".into()];
+) -> Result<(), (String, String)> {
+    let mut owned_args: Vec<String> = vec!["login".into(), "-o".into(), "json".into()];
     if !tenant.trim().is_empty() {
         owned_args.push("--tenant".into());
         owned_args.push(tenant.trim().to_string());
     }
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
-    let mut cmd = build_az_command(&az_path, &python_exe, &arg_refs, direct_proxy);
+    let mut cmd = build_az_command(az_path, python_exe, &arg_refs, direct_proxy);
     // Disable Windows WAM broker so az opens the real web browser and lets the user pick any account/tenant.
     cmd.env("AZURE_CORE_ENABLE_BROKER_ON_WINDOWS", "false")
         .stdin(Stdio::null())
@@ -402,14 +478,14 @@ pub fn login_browser(
 
     let child = cmd
         .spawn()
-        .map_err(|e| format!("无法启动浏览器登录: {}", e))?;
+        .map_err(|e| (String::new(), format!("无法启动浏览器登录: {}", e)))?;
     if let Ok(mut g) = active_pid.lock() {
         *g = Some(child.id());
     }
 
     let output = child
         .wait_with_output()
-        .map_err(|e| format!("等待浏览器登录失败: {}", e))?;
+        .map_err(|e| (String::new(), format!("等待浏览器登录失败: {}", e)))?;
     if let Ok(mut g) = active_pid.lock() {
         *g = None;
     }
@@ -417,14 +493,49 @@ pub fn login_browser(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let combined = format!("{}\n{}", stderr, stdout);
         let err_line = stderr
             .lines()
             .rev()
             .find(|l| !l.trim().is_empty() && !l.trim().starts_with("WARNING:"))
             .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
             .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
-            .unwrap_or("浏览器登录被取消或失败");
-        return Err(friendly_login_error(err_line));
+            .unwrap_or("浏览器登录被取消或失败")
+            .to_string();
+        return Err((combined, err_line));
+    }
+    Ok(())
+}
+
+pub fn login_browser<F>(
+    direct_proxy: &str,
+    tenant: &str,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    mut on_mfa_tenant: F,
+) -> Result<AzureAccountInfo, String>
+where
+    F: FnMut(&str),
+{
+    let (az_path, python_exe) =
+        find_az_binaries().ok_or_else(|| "未检测到 Azure CLI，请先安装".to_string())?;
+
+    if let Err((combined, err_line)) =
+        run_login_browser_once(&az_path, &python_exe, direct_proxy, tenant, active_pid)
+    {
+        if tenant.trim().is_empty() {
+            if let Some(mfa_tenant) = extract_mfa_required_tenant(&combined) {
+                on_mfa_tenant(&mfa_tenant);
+                if let Err((combined2, err_line2)) =
+                    run_login_browser_once(&az_path, &python_exe, direct_proxy, &mfa_tenant, active_pid)
+                {
+                    return Err(friendly_login_error(&combined2, &err_line2));
+                }
+            } else {
+                return Err(friendly_login_error(&combined, &err_line));
+            }
+        } else {
+            return Err(friendly_login_error(&combined, &err_line));
+        }
     }
 
     let acc = get_account(direct_proxy);
@@ -435,18 +546,17 @@ pub fn login_browser(
     }
 }
 
-pub fn login_device_code<F>(
+fn run_login_device_code_once<F>(
+    az_path: &str,
+    python_exe: &str,
     direct_proxy: &str,
     tenant: &str,
     active_pid: &Arc<Mutex<Option<u32>>>,
-    mut on_code: F,
-) -> Result<AzureAccountInfo, String>
+    on_code: &mut F,
+) -> Result<(), (String, String)>
 where
     F: FnMut(DeviceCodeNotice),
 {
-    let (az_path, python_exe) =
-        find_az_binaries().ok_or_else(|| "未检测到 Azure CLI，请先安装".to_string())?;
-
     let mut owned_args: Vec<String> = vec![
         "login".into(),
         "--use-device-code".into(),
@@ -459,7 +569,7 @@ where
     }
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
-    let mut cmd = build_az_command(&az_path, &python_exe, &arg_refs, direct_proxy);
+    let mut cmd = build_az_command(az_path, python_exe, &arg_refs, direct_proxy);
     cmd.env("AZURE_CORE_ENABLE_BROKER_ON_WINDOWS", "false")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -467,12 +577,15 @@ where
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("无法启动设备码登录: {}", e))?;
+        .map_err(|e| (String::new(), format!("无法启动设备码登录: {}", e)))?;
     if let Ok(mut g) = active_pid.lock() {
         *g = Some(child.id());
     }
 
-    let stderr = child.stderr.take().ok_or("无法读取登录输出")?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| (String::new(), "无法读取登录输出".to_string()))?;
     let reader = BufReader::new(stderr);
     let mut err_lines = Vec::new();
     let mut notified = false;
@@ -502,12 +615,13 @@ where
 
     let status = child
         .wait()
-        .map_err(|e| format!("等待设备码登录失败: {}", e))?;
+        .map_err(|e| (String::new(), format!("等待设备码登录失败: {}", e)))?;
     if let Ok(mut g) = active_pid.lock() {
         *g = None;
     }
 
     if !status.success() {
+        let combined = err_lines.join("\n");
         let msg = err_lines
             .iter()
             .rev()
@@ -517,7 +631,52 @@ where
             })
             .cloned()
             .unwrap_or_else(|| "设备码登录已取消或超时".into());
-        return Err(friendly_login_error(&msg));
+        return Err((combined, msg));
+    }
+    Ok(())
+}
+
+pub fn login_device_code<F, M>(
+    direct_proxy: &str,
+    tenant: &str,
+    active_pid: &Arc<Mutex<Option<u32>>>,
+    mut on_code: F,
+    mut on_mfa_tenant: M,
+) -> Result<AzureAccountInfo, String>
+where
+    F: FnMut(DeviceCodeNotice),
+    M: FnMut(&str),
+{
+    let (az_path, python_exe) =
+        find_az_binaries().ok_or_else(|| "未检测到 Azure CLI，请先安装".to_string())?;
+
+    if let Err((combined, msg)) = run_login_device_code_once(
+        &az_path,
+        &python_exe,
+        direct_proxy,
+        tenant,
+        active_pid,
+        &mut on_code,
+    ) {
+        if tenant.trim().is_empty() {
+            if let Some(mfa_tenant) = extract_mfa_required_tenant(&combined) {
+                on_mfa_tenant(&mfa_tenant);
+                if let Err((combined2, msg2)) = run_login_device_code_once(
+                    &az_path,
+                    &python_exe,
+                    direct_proxy,
+                    &mfa_tenant,
+                    active_pid,
+                    &mut on_code,
+                ) {
+                    return Err(friendly_login_error(&combined2, &msg2));
+                }
+            } else {
+                return Err(friendly_login_error(&combined, &msg));
+            }
+        } else {
+            return Err(friendly_login_error(&combined, &msg));
+        }
     }
 
     let acc = get_account(direct_proxy);
@@ -1978,5 +2137,23 @@ mod tests {
         assert_eq!(ins.detected_free_gb, Some(100.0));
         assert!((ins.egress_unit_price_usd.unwrap() - 0.087).abs() < 1e-4);
         assert!((ins.egress_unit_price_billing.unwrap() - 0.087).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_extract_mfa_required_tenant() {
+        let sample = "Authentication failed against tenant 11112222-3333-4444-5555-666677778888 'Default Directory': SubError: basic_action V2Error: invalid_grant AADSTS50076: you must use multi-factor authentication to access '797f4846-ba00-4fd7-ba43-dac1f8f63013'. Trace ID: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\nIf you need to access subscriptions in the following tenants, please use `az login --tenant TENANT_ID`.\n11112222-3333-4444-5555-666677778888 'Default Directory'\nNo subscriptions found for user@example.com.";
+        assert_eq!(
+            extract_mfa_required_tenant(sample),
+            Some("11112222-3333-4444-5555-666677778888".into())
+        );
+
+        let hint_only = "If you need to access subscriptions in the following tenants, please use `az login --tenant TENANT_ID`.\na1b2c3d4-e5f6-1111-2222-333344445555 '默认目录'\n";
+        assert_eq!(
+            extract_mfa_required_tenant(hint_only),
+            Some("a1b2c3d4-e5f6-1111-2222-333344445555".into())
+        );
+
+        let regular_err = "No subscriptions found for user@example.com.";
+        assert_eq!(extract_mfa_required_tenant(regular_err), None);
     }
 }

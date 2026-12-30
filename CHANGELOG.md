@@ -4,6 +4,38 @@
 
 ---
 
+## [v0.1.5] - 2026-12-30（Clash 直连端口自动注入与 MFA 租户自动识别重试）
+
+### 1. 版本与范围
+- 版本号由 `0.1.4` 升级至 `0.1.5`（同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`）。
+- 解决新设备开箱即用时的两大阻塞点：无预配直连端口导致的 `az` / 基线连接失败，以及个人账号默认租户强制 MFA（`AADSTS50076`）导致的首次登录失败。
+
+### 2. 主要变更
+- **Clash `DIRECT` 直连端口自动检测与主动注入（[clash.rs](src-tauri/src/clash.rs)、[config.rs](src-tauri/src/config.rs)、[lib.rs](src-tauri/src/lib.rs)、[main.ts](src/main.ts)）**：
+  - 移除 `AppConfig::default()` 中写死的 `http://127.0.0.1:7889` 与 `http://127.0.0.1:7888`；全新安装时自动识别 Clash `mixed-port` 作为代理端口默认值。
+  - 新增 `ensure_direct_listener` 与幂等 YAML 注入器 `inject_direct_listener_in_yaml`：
+    - 已有可用直连端口（如用户已配置 `proxy: DIRECT`）时直接复用，**零文件修改、零重载**；
+    - 未检测到直连监听（或配置指向失效本地端口）且 Clash Mihomo 在线时，避开配置与本机所有已占端口（优先 `7889 / 17889 / ...`），自动向 `clash-verge.yaml` 与当前活跃配置（同时兼容 `local` 与 `remote` 订阅）注入 `azureip-guard-direct`（`type: mixed, listen: 127.0.0.1, proxy: DIRECT`），通过命名管道 `payload` 热重载立即生效，校验端口可达并自动持久化至 `azure_direct_proxy`；
+    - Clash 未运行时优雅回退系统直连，不阻塞 `az` CLI 执行。
+  - 在启动、安装 CLI、登录及换 IP 前自动保障直连端口就绪；在「连通」页「Azure 直连端口」旁新增 **`自动注入`** 一键按钮。
+- **Azure 登录 MFA（`AADSTS50076` / `AADSTS50079`）租户自动识别与重试（[azure.rs](src-tauri/src/azure.rs)、[lib.rs](src-tauri/src/lib.rs)、[main.ts](src/main.ts)）**：
+  - 浏览器登录与设备码登录在未填写租户 ID 首次失败时，自动解析 `AADSTS50076 / AADSTS50079 / Status_InteractionRequired / az login --tenant` 中的真实租户 UUID（自动排除 ARM 应用 ID 与 Trace/Correlation ID）；
+  - 自动将识别到的租户 ID 写入配置、实时回填至界面输入框，并立刻自动重新拉起带 `--tenant <UUID>` 的浏览器/设备码登录以触发微软 MFA 二次验证；
+  - 同步优化 MFA 报错中文提示。
+- **单元测试**：
+  - 新增 `test_inject_direct_listener_when_missing_or_existing`（覆盖无 `listeners:`、已有其他 listener、空数组 `listeners: []`、已有 `DIRECT` 幂等跳过 4 类场景）与 `test_extract_mfa_required_tenant`。
+
+### 3. 涉及文件
+- `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`（版本号 `0.1.5`）
+- `src-tauri/src/config.rs`、`src-tauri/src/clash.rs`、`src-tauri/src/azure.rs`、`src-tauri/src/lib.rs`
+- `src/main.ts`、`README.md`、`CHANGELOG.md`
+
+### 4. 构建与发布
+- 通过 `tsc --noEmit && vite build`、`cargo test --offline`（11/11）及实机 Clash Verge 集成验证；
+- 构建 `AzureIP Guard_0.1.5_x64-setup.exe` 与 `azureip-guard.exe`，生成 `SHA256SUMS.txt`，推送 `main` 并发布 GitHub Release `v0.1.5`。
+
+---
+
 ## [v0.1.4] - 2026-12-29（动态月均预算、消费节奏颜色分级与超速感叹号预警）
 
 ### 1. 版本与范围

@@ -163,6 +163,15 @@ interface ClashStatusInfo {
   available_nodes: string[];
   local_profiles: ClashProfileItem[];
   detected_direct_port: number | null;
+  detected_mixed_port: number | null;
+}
+
+interface DirectPortOutcome {
+  port: number;
+  proxy_url: string;
+  injected: boolean;
+  reloaded: boolean;
+  message: string;
 }
 
 interface ProbeResult {
@@ -268,6 +277,7 @@ const ui = {
   proxyTestOk: null as boolean | null,
   proxyTestMsg: "",
   testingDirect: false,
+  injectingDirect: false,
   directTestOk: null as boolean | null,
   directTestMsg: "",
   refreshingAll: false,
@@ -346,7 +356,7 @@ async function refreshDashboard(refreshAzure = false, syncDraft = false) {
     });
     ui.snap = snap;
     ui.countdownSec = snap.watchdog.next_check_sec;
-    if (syncDraft || !ui.draft) {
+    if (syncDraft || !ui.draft || ui.view === "home") {
       ui.draft = JSON.parse(JSON.stringify(snap.config));
     }
     render();
@@ -963,6 +973,30 @@ async function doTestDirectProxy() {
   }
 }
 
+async function doInjectDirectPort() {
+  if (ui.injectingDirect) return;
+  syncDraftFromDom();
+  ui.injectingDirect = true;
+  ui.directTestOk = null;
+  ui.directTestMsg = "正在检测或向 Clash 注入直连端口...";
+  render();
+  try {
+    const out = await invoke<DirectPortOutcome>("ensure_clash_direct_port");
+    ui.directTestOk = true;
+    ui.directTestMsg = out.message;
+    showNotice(out.message);
+    await refreshDashboard(false, true);
+  } catch (e) {
+    const err = `自动注入失败: ${String(e)}`;
+    ui.directTestOk = false;
+    ui.directTestMsg = err;
+    showNotice(err);
+  } finally {
+    ui.injectingDirect = false;
+    render();
+  }
+}
+
 async function doToggleAutostart() {
   if (!ui.snap) return;
   try {
@@ -1515,7 +1549,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
               : ""
           }
         </div>
-        <span class="field-hint">浏览器登录会直接拉起默认浏览器，可自由选择目标 Azure 账号。</span>
+        <span class="field-hint">浏览器登录会拉起默认浏览器；若租户要求 MFA 双重验证将自动识别租户 ID 并重试。</span>
         ${
           acc.logged_in
             ? `
@@ -1637,7 +1671,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
         <div class="field-group" style="margin-top:8px">
           <label class="field-label">本地代理端口</label>
           <div class="kv-row">
-            <input class="mono-input" id="inp-probe-proxy" value="${esc(d.probe_proxy_url)}" placeholder="http://127.0.0.1:7888" />
+            <input class="mono-input" id="inp-probe-proxy" value="${esc(d.probe_proxy_url)}" placeholder="自动识别 Clash 混合端口（如 http://127.0.0.1:7897）" />
             <button class="small-btn ghost" id="btn-test-proxy-port" ${ui.testingProxy ? "disabled" : ""}>${ui.testingProxy ? "测试中" : "测通"}</button>
           </div>
           ${
@@ -1661,12 +1695,13 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
       <section class="card">
         <div class="card-head">
           <span class="card-title">直连端口</span>
-          <span class="chip">${d.azure_direct_proxy ? "直连端口" : "系统直连"}</span>
+          <span class="chip ${d.azure_direct_proxy ? "good" : ""}">${d.azure_direct_proxy ? "直连端口" : "自动/系统直连"}</span>
         </div>
         <div class="field-group">
           <label class="field-label">Azure 直连端口</label>
           <div class="kv-row">
-            <input class="mono-input" id="inp-direct-proxy" value="${esc(d.azure_direct_proxy)}" placeholder="http://127.0.0.1:7889" />
+            <input class="mono-input" id="inp-direct-proxy" value="${esc(d.azure_direct_proxy)}" placeholder="留空自动检测或向 Clash 注入直连端口" />
+            <button class="small-btn" id="btn-inject-direct" title="自动检测 Clash 现有直连端口；若不存在则自动注入并热重载" ${ui.injectingDirect ? "disabled" : ""}>${ui.injectingDirect ? "注入中" : "自动注入"}</button>
             <button class="small-btn ghost" id="btn-test-direct" ${ui.testingDirect ? "disabled" : ""}>${ui.testingDirect ? "测试中" : "测通"}</button>
           </div>
           ${
@@ -1674,7 +1709,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
               ? `<div class="inline-status ${ui.directTestOk === false ? "bad" : ""}">${esc(ui.directTestMsg)}</div>`
               : ""
           }
-          <span class="field-hint">所有 az CLI 命令与基线自检走此端口，避免代理异常时被 TUN 规则阻断。</span>
+          <span class="field-hint">所有 az CLI 命令与基线自检走此端口。启动时若 Clash 无直连监听会自动注入并热重载，避免代理异常时被 TUN 阻断。</span>
         </div>
         <div class="toggle-line">
           <div>
@@ -2514,6 +2549,7 @@ function bindEvents() {
   on("btn-az-logout", () => void doAzLogout());
   on("btn-load-subs", () => void doLoadSubscriptions());
   on("btn-test-proxy-port", () => void doTestProxyPort());
+  on("btn-inject-direct", () => void doInjectDirectPort());
   on("btn-test-direct", () => void doTestDirectProxy());
   on("btn-save-settings", () => void saveCurrentSettings());
   on("btn-scan-vms", () => void doScanVms());
@@ -2691,6 +2727,17 @@ async function bootstrap() {
   await listen<DeviceCodeNotice>("az-device-code", (ev) => {
     ui.deviceCode = ev.payload;
     render();
+  });
+
+  await listen<string>("az-mfa-tenant", (ev) => {
+    const tid = String(ev.payload || "").trim();
+    if (tid) {
+      if (ui.draft) ui.draft.azure_tenant = tid;
+      const inp = document.getElementById("inp-az-tenant") as HTMLInputElement | null;
+      if (inp) inp.value = tid;
+      showNotice(`检测到租户要求 MFA 双重验证，已自动填入租户 ID (${tid}) 并重新发起验证...`);
+      render();
+    }
   });
 
   // Live 1s countdown ticker for watchdog chip

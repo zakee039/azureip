@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
@@ -32,6 +34,16 @@ pub struct ClashStatusInfo {
     pub available_nodes: Vec<String>,
     pub local_profiles: Vec<ClashProfileItem>,
     pub detected_direct_port: Option<u16>,
+    pub detected_mixed_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectPortOutcome {
+    pub port: u16,
+    pub proxy_url: String,
+    pub injected: bool,
+    pub reloaded: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,7 +384,7 @@ pub fn extract_proxies_from_yaml(content: &str) -> Vec<(String, String)> {
 }
 
 /// Detect direct listener port (`proxy: DIRECT`) from a Clash profile YAML if present.
-fn detect_direct_listener_port(content: &str) -> Option<u16> {
+pub fn detect_direct_listener_port(content: &str) -> Option<u16> {
     let mut in_listeners = false;
     let mut listeners_indent = 0usize;
     let mut cur_port: Option<u16> = None;
@@ -385,9 +397,12 @@ fn detect_direct_listener_port(content: &str) -> Option<u16> {
         }
         let ind = indent_of(line);
         if !in_listeners {
-            if trimmed == "listeners:" {
-                in_listeners = true;
-                listeners_indent = ind;
+            if trimmed == "listeners:" || trimmed.starts_with("listeners:") {
+                let after = trimmed["listeners:".len()..].trim();
+                if after.is_empty() || after.starts_with('#') {
+                    in_listeners = true;
+                    listeners_indent = ind;
+                }
             }
             continue;
         }
@@ -404,6 +419,25 @@ fn detect_direct_listener_port(content: &str) -> Option<u16> {
             cur_port = None;
             cur_is_direct = false;
             let after = trimmed[1..].trim();
+            if after.starts_with('{') && after.ends_with('}') {
+                let inner = &after[1..after.len() - 1];
+                let mut p: Option<u16> = None;
+                let mut is_dir = false;
+                for part in inner.split(',') {
+                    if let Some((k, v)) = part.split_once(':') {
+                        let cv = unquote_yaml_scalar(v);
+                        if k.trim() == "proxy" && cv.eq_ignore_ascii_case("DIRECT") {
+                            is_dir = true;
+                        } else if k.trim() == "port" {
+                            p = cv.parse::<u16>().ok();
+                        }
+                    }
+                }
+                if is_dir && p.is_some() {
+                    return p;
+                }
+                continue;
+            }
             if let Some((k, v)) = after.split_once(':') {
                 let cv = unquote_yaml_scalar(strip_inline_comment(v));
                 if k.trim() == "proxy" && cv.eq_ignore_ascii_case("DIRECT") {
@@ -428,6 +462,237 @@ fn detect_direct_listener_port(content: &str) -> Option<u16> {
     } else {
         None
     }
+}
+
+/// Detect top-level `mixed-port` (or fallback `port`) from Clash YAML.
+pub fn detect_mixed_port(content: &str) -> Option<u16> {
+    let mut http_port: Option<u16> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || indent_of(line) != 0 {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let cv = unquote_yaml_scalar(strip_inline_comment(v));
+            if key == "mixed-port" {
+                if let Ok(p) = cv.parse::<u16>() {
+                    if p > 0 {
+                        return Some(p);
+                    }
+                }
+            } else if key == "port" && http_port.is_none() {
+                if let Ok(p) = cv.parse::<u16>() {
+                    if p > 0 {
+                        http_port = Some(p);
+                    }
+                }
+            }
+        }
+    }
+    http_port
+}
+
+/// Collect local ports already configured in a Clash YAML (top-level ports + listeners).
+fn collect_ports_in_yaml(content: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    let mut in_listeners = false;
+    let mut listeners_indent = 0usize;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let ind = indent_of(line);
+        if ind == 0 && !(in_listeners && trimmed.starts_with('-')) {
+            if trimmed == "listeners:" || trimmed.starts_with("listeners:") {
+                let after = trimmed["listeners:".len()..].trim();
+                in_listeners = after.is_empty() || after.starts_with('#');
+                listeners_indent = ind;
+                continue;
+            }
+            in_listeners = false;
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                let cv = unquote_yaml_scalar(strip_inline_comment(v));
+                if matches!(key, "mixed-port" | "port" | "socks-port" | "redir-port" | "tproxy-port") {
+                    if let Ok(p) = cv.parse::<u16>() {
+                        if p > 0 && !ports.contains(&p) {
+                            ports.push(p);
+                        }
+                    }
+                } else if key == "external-controller" {
+                    if let Some((_, pstr)) = cv.rsplit_once(':') {
+                        if let Ok(p) = pstr.parse::<u16>() {
+                            if p > 0 && !ports.contains(&p) {
+                                ports.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if in_listeners {
+            if ind <= listeners_indent && !trimmed.starts_with('-') {
+                in_listeners = false;
+                continue;
+            }
+            let effective = trimmed.trim_start_matches('-').trim();
+            if effective.starts_with('{') && effective.ends_with('}') {
+                for part in effective[1..effective.len() - 1].split(',') {
+                    if let Some((k, v)) = part.split_once(':') {
+                        if k.trim() == "port" {
+                            if let Ok(p) = unquote_yaml_scalar(v).parse::<u16>() {
+                                if p > 0 && !ports.contains(&p) {
+                                    ports.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some((k, v)) = effective.split_once(':') {
+                if k.trim() == "port" {
+                    if let Ok(p) = unquote_yaml_scalar(strip_inline_comment(v)).parse::<u16>() {
+                        if p > 0 && !ports.contains(&p) {
+                            ports.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+
+/// Inject a Clash `DIRECT` mixed listener entry into YAML without clobbering existing listeners.
+/// Returns `(updated_content, changed)`.
+pub fn inject_direct_listener_in_yaml(content: &str, port: u16) -> (String, bool) {
+    if detect_direct_listener_port(content).is_some() {
+        return (content.to_string(), false);
+    }
+
+    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let has_trailing_nl = content.ends_with('\n');
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+
+    let mut listeners_line: Option<usize> = None;
+    let mut listeners_inline_empty = false;
+    let mut listeners_indent = 0usize;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if indent_of(line) == 0 && trimmed.starts_with("listeners:") {
+            let after = strip_inline_comment(&trimmed["listeners:".len()..]).trim();
+            if after.is_empty() {
+                listeners_line = Some(idx);
+                listeners_indent = 0;
+                break;
+            } else if after == "[]" {
+                listeners_line = Some(idx);
+                listeners_inline_empty = true;
+                listeners_indent = 0;
+                break;
+            }
+        }
+    }
+
+    if let Some(start_idx) = listeners_line {
+        if listeners_inline_empty {
+            lines[start_idx] = "listeners:".into();
+        }
+
+        // Find end of existing `listeners:` sequence and match its item indentation
+        let mut insert_at = start_idx + 1;
+        let mut item_indent: Option<usize> = None;
+        for idx in (start_idx + 1)..lines.len() {
+            let trimmed = lines[idx].trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let ind = indent_of(&lines[idx]);
+            if ind <= listeners_indent && !trimmed.starts_with('-') {
+                break;
+            }
+            if trimmed.starts_with('-') && item_indent.is_none() {
+                item_indent = Some(ind);
+            }
+            insert_at = idx + 1;
+        }
+
+        let pad = " ".repeat(item_indent.unwrap_or(0));
+        let entry = vec![
+            format!("{}- name: azureip-guard-direct", pad),
+            format!("{}  type: mixed", pad),
+            format!("{}  listen: 127.0.0.1", pad),
+            format!("{}  port: {}", pad, port),
+            format!("{}  proxy: DIRECT", pad),
+        ];
+        for (offset, el) in entry.into_iter().enumerate() {
+            lines.insert(insert_at + offset, el);
+        }
+    } else {
+        if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("listeners:".into());
+        lines.push("- name: azureip-guard-direct".into());
+        lines.push("  type: mixed".into());
+        lines.push("  listen: 127.0.0.1".into());
+        lines.push(format!("  port: {}", port));
+        lines.push("  proxy: DIRECT".into());
+    }
+
+    let mut out = lines.join(eol);
+    if has_trailing_nl || !out.is_empty() {
+        out.push_str(eol);
+    }
+    (out, true)
+}
+
+/// Check if a configured proxy URL is listening (for loopback addresses).
+/// Returns `false` if empty or loopback connection fails; returns `true` for non-loopback custom proxies.
+pub fn is_proxy_reachable(proxy_url: &str) -> bool {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let host_port = host_port.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(host_port);
+    let Some((host, port_str)) = host_port.rsplit_once(':') else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    let h = host.trim().trim_matches(['[', ']']);
+    if h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost") || h == "::1" {
+        let addr: SocketAddr = format!("127.0.0.1:{}", port)
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], port)));
+        TcpStream::connect_timeout(&addr, Duration::from_millis(350)).is_ok()
+    } else {
+        true
+    }
+}
+
+pub fn choose_free_direct_port(used_ports: &[u16]) -> Option<u16> {
+    const CANDIDATES: &[u16] = &[7889, 17889, 17890, 17891, 17892, 17893, 27889, 27890, 37889];
+    for &p in CANDIDATES {
+        if !used_ports.contains(&p) && TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return Some(p);
+        }
+    }
+    TcpListener::bind(("127.0.0.1", 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
 }
 
 /// Replace `server:` for `target_node` inside `proxies:` while preserving comments, indentation, and line endings.
@@ -653,7 +918,7 @@ fn parse_verge_profiles_yaml(content: &str) -> (String, Vec<(String, String, Str
                  name: &mut String,
                  file: &mut String,
                  out: &mut Vec<(String, String, String)>| {
-        if typ == "local" && !uid.is_empty() && !file.is_empty() {
+        if (typ == "local" || typ == "remote") && !uid.is_empty() && !file.is_empty() {
             let disp = if name.is_empty() { uid.clone() } else { name.clone() };
             out.push((uid.clone(), disp, file.clone()));
         }
@@ -735,8 +1000,22 @@ pub fn inspect_clash_status(clash_cfg: &ClashSyncConfig) -> ClashStatusInfo {
     let mut available_nodes = Vec::new();
     let mut node_current_ip = String::new();
     let mut detected_direct_port = None;
+    let mut detected_mixed_port = None;
 
     if verge_found {
+        // Inspect runtime clash-verge.yaml first for authoritative active listeners & mixed-port
+        let runtime_yaml = verge_dir.join("clash-verge.yaml");
+        let runtime_content_opt = fs::read_to_string(&runtime_yaml).ok();
+        if let Some(ref rcontent) = runtime_content_opt {
+            detected_direct_port = detect_direct_listener_port(rcontent);
+            detected_mixed_port = detect_mixed_port(rcontent);
+        }
+        if detected_mixed_port.is_none() {
+            if let Ok(cfg_yaml) = fs::read_to_string(verge_dir.join("config.yaml")) {
+                detected_mixed_port = detect_mixed_port(&cfg_yaml);
+            }
+        }
+
         let profiles_yaml_path = verge_dir.join("profiles.yaml");
         if let Ok(content) = fs::read_to_string(&profiles_yaml_path) {
             let (current_uid, locals) = parse_verge_profiles_yaml(&content);
@@ -752,7 +1031,12 @@ pub fn inspect_clash_status(clash_cfg: &ClashSyncConfig) -> ClashStatusInfo {
                         active_profile_name = name.clone();
                         active_profile_file = file.clone();
                         available_nodes = proxies.iter().map(|(n, _)| n.clone()).collect();
-                        detected_direct_port = detect_direct_listener_port(&pcontent);
+                        if detected_direct_port.is_none() {
+                            detected_direct_port = detect_direct_listener_port(&pcontent);
+                        }
+                        if detected_mixed_port.is_none() {
+                            detected_mixed_port = detect_mixed_port(&pcontent);
+                        }
                     }
                     for (pn, ps) in &proxies {
                         if pn == &clash_cfg.node_name {
@@ -778,14 +1062,10 @@ pub fn inspect_clash_status(clash_cfg: &ClashSyncConfig) -> ClashStatusInfo {
         }
 
         // Also inspect runtime clash-verge.yaml as fallback / authoritative live server value
-        let runtime_yaml = verge_dir.join("clash-verge.yaml");
-        if let Ok(rcontent) = fs::read_to_string(&runtime_yaml) {
+        if let Some(rcontent) = runtime_content_opt {
             let proxies = extract_proxies_from_yaml(&rcontent);
             if available_nodes.is_empty() {
                 available_nodes = proxies.iter().map(|(n, _)| n.clone()).collect();
-            }
-            if detected_direct_port.is_none() {
-                detected_direct_port = detect_direct_listener_port(&rcontent);
             }
             for (pn, ps) in proxies {
                 if pn == clash_cfg.node_name {
@@ -809,6 +1089,159 @@ pub fn inspect_clash_status(clash_cfg: &ClashSyncConfig) -> ClashStatusInfo {
         available_nodes,
         local_profiles,
         detected_direct_port,
+        detected_mixed_port,
+    }
+}
+
+fn reload_runtime_payload(clash_cfg: &ClashSyncConfig, runtime_yaml: &Path, runtime_content: &str) -> Result<(), String> {
+    let req_body = if !runtime_content.trim().is_empty() {
+        serde_json::json!({
+            "path": "",
+            "payload": runtime_content
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "path": runtime_yaml.to_string_lossy().to_string(),
+            "payload": ""
+        })
+        .to_string()
+    };
+    match controller_request(clash_cfg, "PUT", "/configs?force=true", Some(&req_body), 12) {
+        Ok(resp) if (200..300).contains(&resp.status_code) => Ok(()),
+        Ok(resp) => Err(format!("热重载返回 HTTP {}: {}", resp.status_code, resp.body)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Detect an existing Clash `DIRECT` listener or inject a dedicated `azureip-guard-direct` listener
+/// into `clash-verge.yaml` (and the active profile for persistence) and hot-reload Mihomo.
+pub fn ensure_direct_listener(clash_cfg: &ClashSyncConfig) -> Result<DirectPortOutcome, String> {
+    let verge_dir = PathBuf::from(&clash_cfg.verge_dir);
+    if !verge_dir.is_dir() {
+        return Err(format!("未找到 Clash Verge 目录: {}", verge_dir.display()));
+    }
+    let status = inspect_clash_status(clash_cfg);
+    let runtime_yaml = verge_dir.join("clash-verge.yaml");
+
+    // 1. If Clash already defines a DIRECT listener, reuse it without touching user files!
+    if let Some(port) = status.detected_direct_port {
+        let proxy_url = format!("http://127.0.0.1:{}", port);
+        if is_proxy_reachable(&proxy_url) {
+            return Ok(DirectPortOutcome {
+                port,
+                proxy_url,
+                injected: false,
+                reloaded: false,
+                message: format!("已自动识别现有 Clash 直连端口 127.0.0.1:{}", port),
+            });
+        }
+        // Listener is in YAML but not active in Mihomo yet -> hot-reload runtime yaml
+        if status.mihomo_running && runtime_yaml.is_file() {
+            if let Ok(rcontent) = fs::read_to_string(&runtime_yaml) {
+                let (effective_content, _) = if detect_direct_listener_port(&rcontent).is_some() {
+                    (rcontent, false)
+                } else {
+                    let (updated, chg) = inject_direct_listener_in_yaml(&rcontent, port);
+                    if chg {
+                        let _ = atomic_write_no_backup(&runtime_yaml, &updated);
+                    }
+                    (updated, chg)
+                };
+                let reloaded = reload_runtime_payload(clash_cfg, &runtime_yaml, &effective_content).is_ok();
+                if reloaded {
+                    for _ in 0..10 {
+                        if is_proxy_reachable(&proxy_url) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                }
+                return Ok(DirectPortOutcome {
+                    port,
+                    proxy_url,
+                    injected: false,
+                    reloaded,
+                    message: format!("已启用 Clash 直连端口 127.0.0.1:{}", port),
+                });
+            }
+        }
+        return Ok(DirectPortOutcome {
+            port,
+            proxy_url,
+            injected: false,
+            reloaded: false,
+            message: format!("检测到配置中的直连端口 127.0.0.1:{}（请确保 Clash 内核已运行）", port),
+        });
+    }
+
+    // 2. No DIRECT listener exists yet -> pick a free port and inject into runtime + active profile
+    if !runtime_yaml.is_file() {
+        return Err("未找到 Clash 运行配置 clash-verge.yaml，请先启动 Clash Verge Rev 并选中一个配置文件".into());
+    }
+    let runtime_content = fs::read_to_string(&runtime_yaml)
+        .map_err(|e| format!("读取 clash-verge.yaml 失败: {}", e))?;
+    let mut used_ports = collect_ports_in_yaml(&runtime_content);
+    if let Ok(cfg_yaml) = fs::read_to_string(verge_dir.join("config.yaml")) {
+        for p in collect_ports_in_yaml(&cfg_yaml) {
+            if !used_ports.contains(&p) {
+                used_ports.push(p);
+            }
+        }
+    }
+
+    let port = choose_free_direct_port(&used_ports)
+        .ok_or_else(|| "无法在本机分配空闲的本地直连端口".to_string())?;
+
+    let (updated_runtime, changed_runtime) = inject_direct_listener_in_yaml(&runtime_content, port);
+    if changed_runtime {
+        atomic_write_no_backup(&runtime_yaml, &updated_runtime)?;
+    }
+
+    // Also persist into active profile so Clash Verge preserves the DIRECT listener on restart
+    if !status.active_profile_file.is_empty() {
+        let active_path = verge_dir.join("profiles").join(&status.active_profile_file);
+        if active_path.is_file() {
+            if let Ok(pcontent) = fs::read_to_string(&active_path) {
+                let (updated_prof, changed_prof) = inject_direct_listener_in_yaml(&pcontent, port);
+                if changed_prof {
+                    let _ = atomic_write_no_backup(&active_path, &updated_prof);
+                }
+            }
+        }
+    }
+
+    let proxy_url = format!("http://127.0.0.1:{}", port);
+    let mut reloaded = false;
+    if status.mihomo_running {
+        reload_runtime_payload(clash_cfg, &runtime_yaml, &updated_runtime)?;
+        reloaded = true;
+        for _ in 0..12 {
+            if is_proxy_reachable(&proxy_url) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    if reloaded && is_proxy_reachable(&proxy_url) {
+        Ok(DirectPortOutcome {
+            port,
+            proxy_url,
+            injected: true,
+            reloaded: true,
+            message: format!("未检测到直连端口，已在 Clash 自动注入 127.0.0.1:{} 并热重载生效", port),
+        })
+    } else if !status.mihomo_running {
+        Ok(DirectPortOutcome {
+            port,
+            proxy_url,
+            injected: true,
+            reloaded: false,
+            message: format!("已向 Clash 配置写入直连端口 127.0.0.1:{}，启动 Clash 后生效", port),
+        })
+    } else {
+        Err(format!("已注入直连端口 127.0.0.1:{} 并触发热重载，但端口暂未响应", port))
     }
 }
 
@@ -1224,10 +1657,48 @@ mod tests {
     }
 
     #[test]
+    fn test_inject_direct_listener_when_missing_or_existing() {
+        // Case 1: No listeners block at all
+        let base = "mixed-port: 7897\nmode: rule\nproxies: []\n";
+        let (out1, chg1) = inject_direct_listener_in_yaml(base, 7889);
+        assert!(chg1);
+        assert_eq!(detect_direct_listener_port(&out1), Some(7889));
+        // Idempotent second call must not duplicate
+        let (out1_again, chg1_again) = inject_direct_listener_in_yaml(&out1, 17889);
+        assert!(!chg1_again);
+        assert_eq!(out1_again, out1);
+
+        // Case 2: Existing non-DIRECT listeners block (preserves existing entries & indentation)
+        let with_other = "mixed-port: 7897\r\nlisteners:\r\n  - name: ai-in\r\n    type: mixed\r\n    listen: 127.0.0.1\r\n    port: 7888\r\n    proxy: AI_GROUP\r\nproxies: []\r\n";
+        let (out2, chg2) = inject_direct_listener_in_yaml(with_other, 17889);
+        assert!(chg2);
+        assert!(out2.contains("name: ai-in"));
+        assert!(out2.contains("  - name: azureip-guard-direct\r\n"));
+        assert_eq!(detect_direct_listener_port(&out2), Some(17889));
+        assert!(out2.contains("\r\nproxies: []\r\n"));
+
+        // Case 3: Inline empty `listeners: []`
+        let empty_arr = "mixed-port: 7897\nlisteners: []\nproxies: []\n";
+        let (out3, chg3) = inject_direct_listener_in_yaml(empty_arr, 7889);
+        assert!(chg3);
+        assert_eq!(detect_direct_listener_port(&out3), Some(7889));
+        assert!(!out3.contains("listeners: []"));
+
+        // Case 4: Already has DIRECT listener -> untouched
+        let has_dir = "listeners:\n- name: DIRECT\n  type: mixed\n  port: 7889\n  proxy: DIRECT\n";
+        let (out4, chg4) = inject_direct_listener_in_yaml(has_dir, 17889);
+        assert!(!chg4);
+        assert_eq!(out4, has_dir);
+    }
+
+    #[test]
     #[ignore]
     fn live_verify_clash_verge_probe_and_baseline() {
         let mut cfg = AppConfig::default();
         let init_status = inspect_clash_status(&cfg.clash);
+        if let Some(dp) = init_status.detected_direct_port {
+            cfg.azure_direct_proxy = format!("http://127.0.0.1:{}", dp);
+        }
         if cfg.clash.node_name.is_empty() {
             cfg.clash.node_name = init_status
                 .available_nodes
