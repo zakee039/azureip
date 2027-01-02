@@ -40,6 +40,7 @@
 | **守护** | 断网自动换 IP 守护（与首页同步）、定时轮换 IP（`关闭 / 4H / 12H / 1D / 3D / 7D`）、冷却与每日上限、先删后建 / 先建后删换 IP 策略 |
 | **费用** | 流量与账单状态、消费节奏与动态月预算详情、`1H / 4H / 12H / 1D / 3D` 更新周期、每月免费流量与起始日、USD 固定月费（自动按微软官方汇率折算）、官方余额页快捷入口 |
 | **Clash** | Clash Verge Rev 目录与 Mihomo 命名管道识别、按 VM IP 自动匹配节点、同 IP 多协议节点联动更新、多配置同步、选择性断连与备用 HTTP 控制器配置 |
+| **订阅** | 本机 Clash / iPhone Stash 分组、YAML 副本与节点多选、生成或重置订阅链接、手动推送及换 IP 后自动推送。[Cloudflare 部署](cloudflare-worker/README.md) |
 | **关于** | AzureIP Guard 与 Azure CLI 双版本检查更新、作者首页 / 开源首页 / 爱发电 / 感谢微软、最近 10 条 IP 更换历史记录 |
 
 ---
@@ -48,7 +49,7 @@
 
 前往 [Releases](https://github.com/zakee039/azureip/releases) 下载最新版本：
 
-- **Windows 安装包（推荐）**：`AzureIP.Guard_0.1.6_x64-setup.exe`（当前用户免管理员安装，自动创建开始菜单与卸载项）
+- **Windows 安装包（推荐）**：`AzureIP.Guard_0.2.0_x64-setup.exe`（当前用户免管理员安装，自动创建开始菜单与卸载项）
 - **单文件绿色便携版**：`azureip-guard.exe`（免安装，拷到固定目录双击即可运行，支持应用内校验自更新）
 - **完整性校验**：`SHA256SUMS.txt`
 
@@ -84,7 +85,7 @@ cd src-tauri
 cargo test
 ```
 
-推送 `v*` 标签（如 `git tag v0.1.6 && git push origin v0.1.6`）或在 GitHub Actions 页面手动触发工作流，将自动构建并发布安装包、绿色单文件与 `SHA256SUMS.txt` 至 Releases。
+推送 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`）或在 GitHub Actions 页面手动触发工作流，将自动构建并发布安装包、绿色单文件与 `SHA256SUMS.txt` 至 Releases。
 
 ---
 

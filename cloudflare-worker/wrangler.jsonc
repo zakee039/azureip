@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "azureip-subs",
+  "main": "worker.js",
+  "compatibility_date": "2025-09-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "routes": [
+    { "pattern": "subs.example.com", "custom_domain": true }
+  ],
+  "kv_namespaces": [
+    { "binding": "SUBS_KV", "id": "REPLACE_WITH_YOUR_KV_NAMESPACE_ID" }
+  ]
+}

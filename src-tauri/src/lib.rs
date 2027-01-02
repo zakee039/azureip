@@ -1,6 +1,7 @@
 mod azure;
 mod clash;
 mod config;
+mod subscription;
 mod updater;
 
 use chrono::{Local, Utc};
@@ -396,6 +397,7 @@ fn execute_full_swap(
 
     let ts_full = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let ts_short = Local::now().format("%H:%M:%S").to_string();
+    let mut subscription_ip = None;
 
     let final_res = match swap_res {
         Ok(outcome) => {
@@ -505,6 +507,7 @@ fn execute_full_swap(
                 }
             }
 
+            subscription_ip = Some(outcome.new_ip.clone());
             Ok(if clash_synced {
                 format!("更换成功：{} -> {}，Clash 已热重载", outcome.old_ip, outcome.new_ip)
             } else {
@@ -549,6 +552,9 @@ fn execute_full_swap(
 
     swapping_flag.store(false, Ordering::SeqCst);
     emit_state_changed(app);
+    if let Some(ip) = subscription_ip {
+        subscription::push_after_swap(app.clone(), ip);
+    }
     final_res
 }
 
@@ -2106,6 +2112,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             open_or_focus_main_window(app);
         }))
+        .manage(subscription::SubscriptionStore::default())
         .manage(AppState {
             inner: shared,
             allow_exit,
@@ -2119,6 +2126,7 @@ pub fn run() {
             run_probe,
             manual_swap_ip,
             manual_sync_clash,
+            subscription::manage_subscriptions,
             set_watchdog_interval,
             set_auto_rotate_hours,
             reset_watchdog_circuit,

@@ -1,6 +1,6 @@
 [package]
 name = "azureip-guard"
-version = "0.1.6"
+version = "0.2.0"
 description = "Lightweight Azure Public IP watchdog and Clash Verge sync launcher"
 authors = ["AzureIP Guard"]
 edition = "2021"
@@ -21,4 +21,9 @@ ureq = { version = "2", features = ["json", "socks-proxy"] }
 winreg = "0.52"
 base64 = "0.22"
 chrono = "0.4"
+getrandom = "0.4"
+rfd = { version = "0.16", default-features = false }
+tempfile = "3"
+url = "2"
+yaml-edit = { version = "0.3.6", default-features = false }
 windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }

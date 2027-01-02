@@ -3,3 +3,7 @@ dist/
 src-tauri/target/
 *.log
 .DS_Store
+cloudflare-worker/.dev.vars*
+cloudflare-worker/.env*
+cloudflare-worker/.wrangler/
+cloudflare-worker/wrangler.production.jsonc

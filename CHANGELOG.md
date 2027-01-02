@@ -4,6 +4,11 @@
 
 ---
 
+## [v0.2.0] - 2027-01-02
+
+- 新增「订阅」模块和本机 Clash、iPhone Stash 两个默认分组。导入时保留独立 YAML 副本，推送时按勾选的节点更新 `server`，支持手动推送、换 IP 后自动推送及链接重置。
+- 提供可绑定自定义域名的 [Cloudflare Worker](cloudflare-worker/README.md)。KV 加密保存 YAML，Clash / Stash 通过带 Token 的 HTTPS 链接拉取。
+
 ## [v0.1.6] - 2026-12-30（按 VM IP 自动匹配 Clash 节点、同 IP 多节点同步与专用节点判定端口注入）
 
 ### 1. 版本与范围

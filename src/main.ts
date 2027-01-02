@@ -2,6 +2,7 @@ import "./style.css";
 import appIcon from "./assets/icon.png";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { bindSubscriptions, refreshSubscriptions, renderSubscriptions } from "./subscriptions";
 
 interface AzureTargetConfig {
   subscription_id: string;
@@ -276,7 +277,7 @@ interface DashboardSnapshot {
   history_count: number;
 }
 
-type SettingsTab = "cli" | "net" | "watchdog" | "billing" | "clash" | "history";
+type SettingsTab = "cli" | "net" | "watchdog" | "billing" | "clash" | "subs" | "history";
 
 const ui = {
   view: "home" as "home" | "settings",
@@ -1566,6 +1567,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
     { id: "watchdog", label: "守护" },
     { id: "billing", label: "费用" },
     { id: "clash", label: "Clash" },
+    { id: "subs", label: "订阅" },
     { id: "history", label: "关于" },
   ];
 
@@ -2231,6 +2233,8 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
         </div>
       </section>
     `;
+  } else if (ui.tab === "subs") {
+    body = renderSubscriptions(snap.clash.local_profiles, snap.swapping, esc);
   } else {
     const gUpd = ui.guardUpdateResult;
     const aUpd = ui.azUpdateResult;
@@ -2508,6 +2512,9 @@ function bindEvents() {
   const on = (id: string, fn: () => void) => {
     document.getElementById(id)?.addEventListener("click", fn);
   };
+  if (ui.view === "settings" && ui.tab === "subs") {
+    bindSubscriptions(render, showNotice, copyText);
+  }
 
   // Common
   on("btn-open-logs", () => void openLogsModal());
@@ -2662,6 +2669,7 @@ function bindEvents() {
         await refreshHistory();
       }
       render();
+      if (ui.tab === "subs") void refreshSubscriptions(render);
     });
   });
 
@@ -2848,6 +2856,10 @@ async function bootstrap() {
         }
       });
     }
+  });
+
+  await listen("subscriptions-updated", () => {
+    if (ui.view === "settings" && ui.tab === "subs") void refreshSubscriptions(render);
   });
 
   await listen<DeviceCodeNotice>("az-device-code", (ev) => {

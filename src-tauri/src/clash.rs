@@ -304,102 +304,99 @@ fn indent_of(line: &str) -> usize {
     line.chars().take_while(|c| *c == ' ').count()
 }
 
-/// Extract `(proxy_name, server_value)` pairs from a Clash/Mihomo YAML file.
-pub fn extract_proxies_from_yaml(content: &str) -> Vec<(String, String)> {
-    let mut result = Vec::new();
-    let lines: Vec<&str> = content.lines().collect();
-    let mut in_proxies = false;
-    let mut proxies_indent = 0usize;
-    let mut item_indent: Option<usize> = None;
-    let mut cur_name = String::new();
-    let mut cur_server = String::new();
+struct YamlProxy {
+    name: String,
+    server: String,
+    server_range: Option<std::ops::Range<usize>>,
+}
 
-    let flush = |name: &mut String, server: &mut String, out: &mut Vec<(String, String)>| {
-        if !name.is_empty() {
-            out.push((std::mem::take(name), std::mem::take(server)));
-        } else {
-            server.clear();
-        }
-    };
-
-    for line in &lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let ind = indent_of(line);
-
-        if !in_proxies {
-            if trimmed == "proxies:" || trimmed.starts_with("proxies:") {
-                let after = trimmed["proxies:".len()..].trim();
-                if after.is_empty() || after.starts_with('#') {
-                    in_proxies = true;
-                    proxies_indent = ind;
-                    item_indent = None;
-                }
-            }
-            continue;
-        }
-
-        // Check if we exited `proxies:` block
-        if ind <= proxies_indent && !trimmed.starts_with('-') {
-            flush(&mut cur_name, &mut cur_server, &mut result);
-            break;
-        }
-
-        if trimmed.starts_with('-') {
-            if item_indent.is_none() || Some(ind) == item_indent {
-                flush(&mut cur_name, &mut cur_server, &mut result);
-                item_indent = Some(ind);
-                let after_dash = trimmed[1..].trim();
-                if after_dash.starts_with('{') && after_dash.ends_with('}') {
-                    // Inline flow mapping
-                    let inner = &after_dash[1..after_dash.len() - 1];
-                    let mut n = String::new();
-                    let mut s = String::new();
-                    for part in inner.split(',') {
-                        if let Some((k, v)) = part.split_once(':') {
-                            match k.trim() {
-                                "name" => n = unquote_yaml_scalar(v),
-                                "server" => s = unquote_yaml_scalar(v),
-                                _ => {}
-                            }
-                        }
-                    }
-                    if !n.is_empty() {
-                        result.push((n, s));
-                    }
-                    continue;
-                }
-                if let Some((k, v)) = after_dash.split_once(':') {
-                    let clean_v = unquote_yaml_scalar(strip_inline_comment(v));
-                    match k.trim() {
-                        "name" => cur_name = clean_v,
-                        "server" => cur_server = clean_v,
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-        }
-
-        if let Some(ii) = item_indent {
-            if ind > ii {
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    let key = k.trim();
-                    let clean_v = unquote_yaml_scalar(strip_inline_comment(v));
-                    match key {
-                        "name" => cur_name = clean_v,
-                        "server" => cur_server = clean_v,
-                        _ => {}
-                    }
-                }
-            }
-        }
+fn parse_yaml_proxies(content: &str) -> Result<Vec<YamlProxy>, String> {
+    let yaml = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let offset = content.len() - yaml.len();
+    let file: yaml_edit::YamlFile = yaml.parse().map_err(|_| "YAML 格式无效")?;
+    let mut documents = file.documents();
+    let proxies = documents.next().and_then(|doc| doc.get_sequence("proxies"));
+    if documents.next().is_some() {
+        return Err("配置包含多个 YAML 文档".into());
     }
+    Ok(proxies
+        .into_iter()
+        .flat_map(|sequence| sequence.values().collect::<Vec<_>>())
+        .filter_map(|item| {
+            let mapping = item.as_mapping()?;
+            let name = mapping.get("name")?.as_scalar()?.as_string();
+            let server_node = mapping.get("server");
+            let server_scalar = server_node.as_ref().and_then(|node| node.as_scalar());
+            let server = server_scalar.map(|scalar| scalar.as_string()).unwrap_or_default();
+            let server_range = server_scalar
+                .filter(|scalar| !scalar.is_block() && !scalar.is_null())
+                .and(server_node.as_ref())
+                .map(|node| {
+                    let range = node.byte_range();
+                    offset + range.start as usize..offset + range.end as usize
+                });
+            Some(YamlProxy { name, server, server_range })
+        })
+        .collect())
+}
 
-    flush(&mut cur_name, &mut cur_server, &mut result);
-    result
+pub fn extract_proxies_from_yaml(content: &str) -> Vec<(String, String)> {
+    subscription_yaml_nodes(content).unwrap_or_default()
+}
+
+pub fn subscription_yaml_nodes(content: &str) -> Result<Vec<(String, String)>, String> {
+    Ok(parse_yaml_proxies(content)?
+        .into_iter()
+        .map(|proxy| (proxy.name, proxy.server))
+        .collect())
+}
+
+fn replace_server_values(
+    content: &str,
+    proxies: &[&YamlProxy],
+    new_ip: &str,
+) -> Result<String, String> {
+    let mut edits = Vec::new();
+    for proxy in proxies {
+        if proxy.server == new_ip {
+            continue;
+        }
+        let range = proxy.server_range.clone()
+            .ok_or_else(|| format!("节点 {} 缺少可编辑的 server 字段", proxy.name))?;
+        let value = &content[range.clone()];
+        let start = range.start + value.len() - value.trim_start().len();
+        let end = range.start + value.trim_end().len();
+        let trimmed = &content[start..end];
+        let range = match trimmed.as_bytes() {
+            [b'\'', .., b'\''] | [b'"', .., b'"'] => start + 1..end - 1,
+            _ => start..end,
+        };
+        edits.push(range);
+    }
+    edits.sort_unstable_by_key(|range| range.start);
+    let mut updated = content.to_owned();
+    for range in edits.into_iter().rev() {
+        updated.replace_range(range, new_ip);
+    }
+    Ok(updated)
+}
+
+pub fn replace_selected_servers_in_yaml(
+    content: &str,
+    selected: &[String],
+    new_ip: &str,
+) -> Result<String, String> {
+    let proxies = parse_yaml_proxies(content)?;
+    let mut targets = Vec::with_capacity(selected.len());
+    for name in selected {
+        let mut matching = proxies.iter().filter(|proxy| &proxy.name == name);
+        let target = matching.next().ok_or_else(|| format!("未在配置中找到节点 {}", name))?;
+        if matching.next().is_some() {
+            return Err(format!("配置中存在同名节点 {}", name));
+        }
+        targets.push(target);
+    }
+    replace_server_values(content, &targets, new_ip)
 }
 
 /// Detect direct listener port (`proxy: DIRECT`) from a Clash profile YAML if present.
@@ -1029,269 +1026,37 @@ pub fn replace_nodes_server_in_yaml(
     same_old_ip: Option<&str>,
     new_ip: &str,
 ) -> Result<(String, String, Vec<String>, bool), String> {
-    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
-    let has_trailing_nl = content.ends_with('\n');
-    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-
-    let mut in_proxies = false;
-    let mut proxies_indent = 0usize;
-    let mut item_indent: Option<usize> = None;
-
-    // Collect line ranges for each item in `proxies:`
-    let mut items: Vec<(usize, usize)> = Vec::new();
-    let mut cur_start: Option<usize> = None;
-
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let ind = indent_of(line);
-        if !in_proxies {
-            if trimmed == "proxies:" || trimmed.starts_with("proxies:") {
-                let after = trimmed["proxies:".len()..].trim();
-                if after.is_empty() || after.starts_with('#') {
-                    in_proxies = true;
-                    proxies_indent = ind;
-                }
-            }
-            continue;
-        }
-
-        if ind <= proxies_indent && !trimmed.starts_with('-') {
-            if let Some(st) = cur_start.take() {
-                items.push((st, idx));
-            }
-            break;
-        }
-
-        if trimmed.starts_with('-') && (item_indent.is_none() || Some(ind) == item_indent) {
-            if let Some(st) = cur_start.take() {
-                items.push((st, idx));
-            }
-            item_indent = Some(ind);
-            cur_start = Some(idx);
-        }
-    }
-    if let Some(st) = cur_start.take() {
-        items.push((st, lines.len()));
-    }
-
-    // First pass: find target_node's current server so sibling matching can use it even if caller omitted hint
-    let mut found_target = false;
-    let mut target_old_ip = String::new();
-    for &(start, end) in &items {
-        let first_trimmed = lines[start].trim();
-        let after_dash = first_trimmed.trim_start_matches('-').trim();
-        if after_dash.starts_with('{') && after_dash.ends_with('}') {
-            let inner = &after_dash[1..after_dash.len() - 1];
-            let mut n = String::new();
-            let mut s = String::new();
-            for part in inner.split(',') {
-                if let Some((k, v)) = part.split_once(':') {
-                    match k.trim() {
-                        "name" => n = unquote_yaml_scalar(v),
-                        "server" => s = unquote_yaml_scalar(v),
-                        _ => {}
-                    }
-                }
-            }
-            if !target_node.is_empty() && n == target_node {
-                found_target = true;
-                target_old_ip = s;
-                break;
-            }
-            continue;
-        }
-        let mut n = String::new();
-        let mut s = String::new();
-        for idx in start..end {
-            let trimmed = lines[idx].trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let effective = if idx == start {
-                trimmed.trim_start_matches('-').trim()
-            } else {
-                trimmed
-            };
-            if let Some((k, v)) = effective.split_once(':') {
-                let cv = unquote_yaml_scalar(strip_inline_comment(v));
-                match k.trim() {
-                    "name" => n = cv,
-                    "server" if s.is_empty() => s = cv,
-                    _ => {}
-                }
-            }
-        }
-        if !target_node.is_empty() && n == target_node {
-            found_target = true;
-            target_old_ip = s;
-            break;
-        }
-    }
-
-    let sibling_old_ip: Option<String> = same_old_ip
+    let proxies = parse_yaml_proxies(content)?;
+    let target = proxies.iter().find(|proxy| !target_node.is_empty() && proxy.name == target_node);
+    let sibling_ip = same_old_ip
         .filter(|ip| is_valid_public_ipv4(ip))
-        .map(str::to_string)
-        .or_else(|| {
-            if same_old_ip.is_some() && is_valid_public_ipv4(&target_old_ip) {
-                Some(target_old_ip.clone())
-            } else {
-                None
-            }
-        });
-
-    let mut matched_any = false;
-    let mut old_ip = target_old_ip.clone();
-    let mut updated_names: Vec<String> = Vec::new();
-    let mut changed = false;
-
-    for (start, end) in items {
-        let first_trimmed = lines[start].trim();
-        let after_dash = first_trimmed.trim_start_matches('-').trim();
-
-        // Inline flow format: - { name: Azure-Node, server: 203.0.113.10, ... }
-        if after_dash.starts_with('{') && after_dash.ends_with('}') {
-            let inner = &after_dash[1..after_dash.len() - 1];
-            let mut node_n = String::new();
-            let mut cur_srv = String::new();
-            for part in inner.split(',') {
-                if let Some((k, v)) = part.split_once(':') {
-                    match k.trim() {
-                        "name" => node_n = unquote_yaml_scalar(v),
-                        "server" => cur_srv = unquote_yaml_scalar(v),
-                        _ => {}
-                    }
-                }
-            }
-            let is_target = !target_node.is_empty() && node_n == target_node;
-            let is_sibling = sibling_old_ip
-                .as_deref()
-                .map(|sip| !cur_srv.is_empty() && cur_srv == sip)
-                .unwrap_or(false);
-            if is_target || is_sibling {
-                matched_any = true;
-                if old_ip.is_empty() {
-                    old_ip = cur_srv.clone();
-                }
-                if !node_n.is_empty() && !updated_names.contains(&node_n) {
-                    updated_names.push(node_n);
-                }
-                if cur_srv != new_ip {
-                    let rebuilt_parts: Vec<String> = inner
-                        .split(',')
-                        .map(|part| {
-                            if let Some((k, v)) = part.split_once(':') {
-                                if k.trim() == "server" {
-                                    let trimmed_v = v.trim();
-                                    let new_v = if trimmed_v.starts_with('"') && trimmed_v.ends_with('"') {
-                                        format!("\"{}\"", new_ip)
-                                    } else if trimmed_v.starts_with('\'') && trimmed_v.ends_with('\'') {
-                                        format!("'{}'", new_ip)
-                                    } else {
-                                        new_ip.to_string()
-                                    };
-                                    return format!("{}: {}", k, new_v);
-                                }
-                            }
-                            part.to_string()
-                        })
-                        .collect();
-                    let prefix_end = lines[start].find('{').unwrap_or(0);
-                    let suffix_start = lines[start].rfind('}').unwrap_or(lines[start].len());
-                    lines[start] = format!(
-                        "{}{{{}}}{}",
-                        &lines[start][..prefix_end],
-                        rebuilt_parts.join(","),
-                        &lines[start][suffix_start + 1..]
-                    );
-                    changed = true;
-                }
-            }
-            continue;
-        }
-
-        // Standard multi-line YAML proxy block
-        let mut node_n = String::new();
-        let mut cur_srv = String::new();
-        let mut server_line_idx: Option<usize> = None;
-
-        for idx in start..end {
-            let trimmed = lines[idx].trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let effective = if idx == start {
-                trimmed.trim_start_matches('-').trim()
-            } else {
-                trimmed
-            };
-            if let Some((k, v)) = effective.split_once(':') {
-                let key = k.trim();
-                if key == "name" {
-                    node_n = unquote_yaml_scalar(strip_inline_comment(v));
-                } else if key == "server" && server_line_idx.is_none() {
-                    cur_srv = unquote_yaml_scalar(strip_inline_comment(v));
-                    server_line_idx = Some(idx);
-                }
-            }
-        }
-
-        let is_target = !target_node.is_empty() && node_n == target_node;
-        let is_sibling = sibling_old_ip
-            .as_deref()
-            .map(|sip| !cur_srv.is_empty() && cur_srv == sip)
-            .unwrap_or(false);
-        if is_target || is_sibling {
-            matched_any = true;
-            if let Some(sidx) = server_line_idx {
-                let line = &lines[sidx];
-                if let Some(colon_pos) = line.find("server:") {
-                    let val_start = colon_pos + "server:".len();
-                    let rest = &line[val_start..];
-                    let clean_part = strip_inline_comment(rest);
-                    let comment_part = &rest[clean_part.len()..];
-                    let cur_val = unquote_yaml_scalar(clean_part);
-                    if old_ip.is_empty() {
-                        old_ip = cur_val.clone();
-                    }
-                    if !node_n.is_empty() && !updated_names.contains(&node_n) {
-                        updated_names.push(node_n);
-                    }
-                    if cur_val != new_ip {
-                        let trimmed_v = clean_part.trim();
-                        let formatted_new = if trimmed_v.starts_with('"') && trimmed_v.ends_with('"') {
-                            format!("\"{}\"", new_ip)
-                        } else if trimmed_v.starts_with('\'') && trimmed_v.ends_with('\'') {
-                            format!("'{}'", new_ip)
-                        } else {
-                            new_ip.to_string()
-                        };
-                        lines[sidx] = format!("{} {}{}", &line[..val_start], formatted_new, comment_part);
-                        changed = true;
-                    }
-                }
-            } else if is_target {
-                return Err(format!("节点 {} 缺少 server 字段", target_node));
-            }
-        }
-    }
-
-    if !matched_any && !found_target {
+        .or_else(|| same_old_ip.and(target).map(|proxy| proxy.server.as_str()).filter(|ip| is_valid_public_ipv4(ip)));
+    let matches: Vec<_> = proxies.iter().filter(|proxy| {
+        (!target_node.is_empty() && proxy.name == target_node)
+            || sibling_ip.is_some_and(|ip| proxy.server == ip)
+    }).collect();
+    if matches.is_empty() {
         return Err(format!("未在配置中找到节点 {}", target_node));
     }
-
-    let mut out = lines.join(eol);
-    if has_trailing_nl {
-        out.push_str(eol);
+    let old_ip = target
+        .filter(|proxy| !proxy.server.is_empty())
+        .unwrap_or(matches[0])
+        .server
+        .clone();
+    let mut names = Vec::new();
+    for proxy in &matches {
+        if !proxy.name.is_empty() && !names.contains(&proxy.name) {
+            names.push(proxy.name.clone());
+        }
     }
-    Ok((out, old_ip, updated_names, changed))
+    let updated = replace_server_values(content, &matches, new_ip)?;
+    let changed = updated != content;
+    Ok((updated, old_ip, names, changed))
 }
 
 /// Convenience wrapper replacing a single named node's `server:` field.
-#[allow(dead_code)]
-pub fn replace_node_server_in_yaml(
+#[cfg(test)]
+fn replace_node_server_in_yaml(
     content: &str,
     target_node: &str,
     new_ip: &str,
@@ -2407,6 +2172,15 @@ mod tests {
         assert!(changed);
         assert!(out.contains("  server: 203.0.113.2\n"));
         assert!(out.contains("  server: 198.51.100.1\n"));
+    }
+
+    #[test]
+    fn test_selected_servers_preserve_full_stash_document() {
+        let original = "\u{feff}# 配置\r\nproxies:\r\n- name: Azure-JP-REALITY\r\n  server: 203.0.113.10  # 443\r\n  extra: {name: '其他', server: untouched}\n- {name: AZURE-JP-31771, server: '203.0.113.10', port: 31771} # UDP\r\n- {name: Other, server: 203.0.113.10}\r\nrules: [MATCH,DIRECT]\r\n";
+        let names = vec!["Azure-JP-REALITY".into(), "AZURE-JP-31771".into()];
+        let updated = replace_selected_servers_in_yaml(original, &names, "203.0.113.99").unwrap();
+        assert_eq!(updated, original.replacen("203.0.113.10", "203.0.113.99", 2));
+        assert!(replace_selected_servers_in_yaml(original, &["missing".into()], "203.0.113.99").is_err());
     }
 
     #[test]
