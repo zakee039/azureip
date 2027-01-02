@@ -1843,7 +1843,7 @@ fn public_ip_inventory(items: &[Value]) -> PublicIpInventory {
     counts
 }
 
-fn fetch_public_ip_inventory(sub_id: &str, proxy: &str) -> Option<PublicIpInventory> {
+pub fn fetch_public_ip_inventory(sub_id: &str, proxy: &str) -> Option<PublicIpInventory> {
     let out = run_az(&["network", "public-ip", "list", "--subscription", sub_id, "-o", "json"], proxy).ok()?;
     let ips: Vec<Value> = serde_json::from_str(&out).ok()?;
     Some(public_ip_inventory(&ips))
@@ -1861,6 +1861,16 @@ fn project_ip_charges(
     let remaining_hours = f64::from(cycle.days - covered) * 24.0;
     let forecast = prior + remaining_hours * hourly * f64::from(active);
     (forecast * 100.0).round() / 100.0
+}
+
+/// Reprice only the remaining IP hours. Keep the posted invoice intact.
+pub fn update_ip_forecast(snap: &mut BillingSnapshot, ips: PublicIpInventory, cycle: BillingCycle) {
+    snap.public_ips = Some(ips);
+    if let Some(rate) = snap.ip_hourly_rate {
+        let prior = snap.charges_before_today.map_or(0.0, |charges| charges.public_ip);
+        snap.fixed_cost = project_ip_charges(cycle, prior, snap.cost_through, rate, ips.allocated);
+        snap.fixed_cost_source = "azure_api".into();
+    }
 }
 
 pub fn fetch_billing_and_traffic(
@@ -2088,9 +2098,8 @@ pub fn fetch_billing_and_traffic(
         .or_else(|| previous.and_then(|p| p.ip_hourly_rate));
     snap.public_ips = fetch_public_ip_inventory(sub_id, proxy);
     let prior_ip = snap.charges_before_today.map_or(0.0, |charges| charges.public_ip);
-    if let (Some(rate), Some(ips)) = (snap.ip_hourly_rate, snap.public_ips) {
-        snap.fixed_cost = project_ip_charges(cycle, prior_ip, snap.cost_through, rate, ips.allocated);
-        snap.fixed_cost_source = "azure_api".into();
+    if let Some(ips) = snap.public_ips.filter(|_| snap.ip_hourly_rate.is_some()) {
+        update_ip_forecast(&mut snap, ips, cycle);
     } else if let Some(p) = previous.filter(|p| {
         p.fixed_cost_source == "azure_api" && p.ip_hourly_rate.is_some()
             && p.cycle_start == Some(cycle.start) && snap.public_ips.is_none()
@@ -2122,6 +2131,30 @@ mod tests {
 
     fn december_cycle() -> BillingCycle {
         BillingCycle::new(NaiveDate::from_ymd_opt(2026, 12, 30).unwrap(), 1)
+    }
+
+    #[test]
+    fn idle_ip_cleanup_recalculates_only_future_hours_and_preserves_posted_charges() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let cycle = BillingCycle::new(today, 1);
+        let mut bill = BillingSnapshot {
+            cycle_start: Some(cycle.start),
+            cost_through: today.pred_opt(),
+            charges_before_today: Some(BillCharges { public_ip: 1.63, ..Default::default() }),
+            month_cost: Some(1.76),
+            cost_before_today: Some(1.63),
+            cost_today: Some(0.13),
+            ip_hourly_rate: Some(0.03336),
+            ..Default::default()
+        };
+        let cfg = crate::config::BillingConfig::default();
+        for (allocated, unbound, expected) in [(2, 1, 49.67), (1, 0, 25.65)] {
+            update_ip_forecast(&mut bill, PublicIpInventory { allocated, unbound }, cycle);
+            crate::config::recompute_billing_pace_at(&mut bill, &cfg, today);
+            assert_eq!(bill.public_ips.unwrap().unbound, unbound);
+            assert_eq!(bill.month_cost, Some(1.76));
+            assert_eq!(bill.fixed_cost, expected);
+        }
     }
 
     #[test]

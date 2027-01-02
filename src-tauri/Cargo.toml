@@ -1,6 +1,6 @@
 [package]
 name = "azureip-guard"
-version = "0.2.2"
+version = "0.2.3"
 description = "Lightweight Azure Public IP watchdog and Clash Verge sync launcher"
 authors = ["AzureIP Guard"]
 edition = "2021"

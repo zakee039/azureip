@@ -1303,6 +1303,84 @@ async fn cleanup_orphan_pip(
     .map_err(|e| format!("清理 IP 异常: {}", e))?
 }
 
+// Manual and scheduled refreshes must use the same live Azure inventory.
+// Posted IP-hours alone cannot tell us whether a resource still exists.
+fn sync_billing(
+    inner: &Arc<Mutex<SharedState>>,
+    cfg: &AppConfig,
+    logged_in: bool,
+    sub_fallback: &str,
+    previous: &BillingSnapshot,
+) -> BillingSnapshot {
+    let mut snap = azure::fetch_billing_and_traffic(cfg, logged_in, sub_fallback, Some(previous));
+    if !snap.subscription_id.is_empty() && ip_cleanup::needs_check(snap.public_ips) {
+        let mut target = cfg.azure_target.clone();
+        if target.subscription_id.is_empty() {
+            target.subscription_id.clone_from(&snap.subscription_id);
+        }
+        if target.is_configured() && target.subscription_id.eq_ignore_ascii_case(&snap.subscription_id) {
+            check_billing_ips(inner, &target, &cfg.azure_direct_proxy, &cfg.billing, &mut snap);
+        }
+    }
+    config::save_billing_cache(&snap);
+    if let Ok(mut g) = inner.lock() {
+        g.billing = snap.clone();
+    }
+    snap
+}
+
+fn check_billing_ips(
+    inner: &Arc<Mutex<SharedState>>,
+    target: &AzureTargetConfig,
+    proxy: &str,
+    cfg: &BillingConfig,
+    snap: &mut BillingSnapshot,
+) {
+    // Persist a check even when the swap holds the lock. The retry thread
+    // acquires the same lock before it can touch this VM's resources.
+    let guard = ip_cleanup::IP_OPERATIONS.try_lock();
+    let task = match ip_cleanup::Check::for_billing(target) {
+        Ok(task) => task,
+        Err(e) => {
+            push_log(inner, "WARN", &format!("账单刷新时无法登记公网 IP 检查: {e}"));
+            return;
+        }
+    };
+    let Some(ips) = snap.public_ips else {
+        push_log(inner, "WARN", "账单刷新时无法获取公网 IP 列表，已安排空闲复查");
+        return;
+    };
+    let Ok(_guard) = guard else {
+        push_log(inner, "INFO", "账单刷新时公网 IP 正在变更，已安排空闲复查");
+        return;
+    };
+    push_log(inner, "INFO", &format!(
+        "账单刷新检测到静态公网 IPv4 共 {} 个、未绑定 {} 个，复查目标 VM 的闲置地址",
+        ips.allocated, ips.unbound
+    ));
+    let verified = task.finish(proxy, None, |level, msg| push_log(inner, level, msg));
+    if verified && ips.unbound > 0 {
+        refresh_ip_projection(snap, cfg, proxy, inner);
+    }
+}
+
+fn refresh_ip_projection(
+    snap: &mut BillingSnapshot,
+    billing: &BillingConfig,
+    proxy: &str,
+    inner: &Arc<Mutex<SharedState>>,
+) {
+    let Some(ips) = azure::fetch_public_ip_inventory(&snap.subscription_id, proxy) else {
+        push_log(inner, "WARN", "复查后未能重新读取公网 IP 数量，保留上次查询结果");
+        return;
+    };
+    let cycle = config::BillingCycle::new(Utc::now().date_naive(), billing.traffic_billing_day);
+    if snap.cycle_start == Some(cycle.start) {
+        azure::update_ip_forecast(snap, ips, cycle);
+        config::recompute_billing_pace_at(snap, billing, cycle.today);
+    }
+}
+
 #[tauri::command]
 async fn refresh_billing(app: AppHandle, state: State<'_, AppState>) -> Result<BillingSnapshot, String> {
     if state
@@ -1327,11 +1405,7 @@ async fn refresh_billing(app: AppHandle, state: State<'_, AppState>) -> Result<B
                 g.billing.clone(),
             )
         };
-        let snap = azure::fetch_billing_and_traffic(&cfg, logged_in, &sub_fallback, Some(&prev_billing));
-        config::save_billing_cache(&snap);
-        if let Ok(mut g) = inner.lock() {
-            g.billing = snap.clone();
-        }
+        let snap = sync_billing(&inner, &cfg, logged_in, &sub_fallback, &prev_billing);
         push_log(
             &inner,
             "INFO",
@@ -1773,6 +1847,7 @@ fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
 // ========================== Background Watchdog ==========================
 
 fn spawn_ip_cleanup_retries(
+    app: AppHandle,
     inner: Arc<Mutex<SharedState>>,
     swapping: Arc<AtomicBool>,
 ) {
@@ -1804,7 +1879,26 @@ fn spawn_ip_cleanup_retries(
                 String::new()
             };
             match ip_cleanup::load(&path) {
-                Ok(check) => check.finish(&proxy, None, |level, msg| push_log(&inner, level, msg)),
+                Ok(check) => {
+                    let verified = check.finish(&proxy, None, |level, msg| push_log(&inner, level, msg));
+                    if verified {
+                        let (mut snap, cfg) = match inner.lock() {
+                            Ok(g) if g.billing.subscription_id.eq_ignore_ascii_case(check.subscription()) =>
+                                (g.billing.clone(), g.config.billing.clone()),
+                            _ => continue,
+                        };
+                        refresh_ip_projection(&mut snap, &cfg, &proxy, &inner);
+                        if let Ok(mut g) = inner.lock() {
+                            if g.billing.updated_epoch == snap.updated_epoch
+                                && g.billing.subscription_id == snap.subscription_id
+                            {
+                                g.billing = snap;
+                                config::save_billing_cache(&g.billing);
+                            }
+                        }
+                        emit_state_changed(&app);
+                    }
+                }
                 Err(e) => push_log(&inner, "WARN", &format!("读取公网 IP 待检查任务失败: {e}")),
             }
         }
@@ -2348,16 +2442,7 @@ pub fn run() {
                             .is_ok()
                     {
                         emit_state_changed(&app_boot);
-                        let b = azure::fetch_billing_and_traffic(
-                            &cfg_snap,
-                            logged_in,
-                            &sub_fb,
-                            Some(&prev_billing),
-                        );
-                        config::save_billing_cache(&b);
-                        if let Ok(mut g) = inner_boot.lock() {
-                            g.billing = b.clone();
-                        }
+                        let b = sync_billing(&inner_boot, &cfg_snap, logged_in, &sub_fb, &prev_billing);
                         push_log(
                             &inner_boot,
                             "INFO",
@@ -2382,7 +2467,7 @@ pub fn run() {
                 }
             });
 
-            spawn_ip_cleanup_retries(shared_setup.clone(), swapping_setup.clone());
+            spawn_ip_cleanup_retries(app.handle().clone(), shared_setup.clone(), swapping_setup.clone());
             spawn_watchdog_thread(app.handle().clone(), shared_setup, swapping_setup);
             Ok(())
         })

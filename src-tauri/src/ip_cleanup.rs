@@ -23,18 +23,79 @@ pub struct Check {
     previous_address: String,
     #[serde(default)]
     previous_guid: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    legacy_ips: Vec<(String, String)>,
     #[serde(skip)]
     file: PathBuf,
 }
 
+pub fn needs_check(inventory: Option<config::PublicIpInventory>) -> bool {
+    // A single detached address is also possible when delete-first fails.
+    inventory.is_none_or(|ips| ips.allocated > 1 || ips.unbound > 0)
+}
+
 impl Check {
+    pub fn for_billing(target: &config::AzureTargetConfig) -> Result<Self, String> {
+        // Reuse an outstanding check after a network outage, including any
+        // resource GUID observed before detaching the previous address.
+        for path in pending_files() {
+            if let Ok(job) = load(&path) {
+                if job
+                    .subscription
+                    .eq_ignore_ascii_case(&target.subscription_id)
+                    && job.group.eq_ignore_ascii_case(&target.resource_group)
+                    && job.vm.eq_ignore_ascii_case(&target.vm_name)
+                    && job.nic.eq_ignore_ascii_case(&target.nic_name)
+                    && job.previous_name.eq_ignore_ascii_case(&target.pip_name)
+                    && job.previous_address == target.last_known_ip
+                {
+                    return Ok(job);
+                }
+            }
+        }
+        let mut check = Self::new(target)?;
+        // Before v0.2.2 a failed detach could be followed by a successful
+        // swap that replaced the saved previous address. Require both the
+        // exact failed swap record and the original Guard tag for those IPs.
+        check.include_legacy_failures(&target.pip_prefix, config::load_history());
+        check.save()?;
+        Ok(check)
+    }
+
+    fn include_legacy_failures(&mut self, prefix: &str, history: Vec<config::SwapHistoryItem>) {
+        if prefix.is_empty() {
+            return;
+        }
+        for entry in history {
+            let Some((base, _)) = entry.old_pip_name.rsplit_once('-') else {
+                continue;
+            };
+            if !entry.old_pip_deleted
+                && !entry.old_ip.is_empty()
+                && base.eq_ignore_ascii_case(prefix)
+            {
+                self.legacy_ips.push((entry.old_pip_name, entry.old_ip));
+            }
+        }
+    }
+
+    pub fn subscription(&self) -> &str {
+        &self.subscription
+    }
+
     pub fn begin(target: &config::AzureTargetConfig) -> Result<Self, String> {
+        let check = Self::new(target)?;
+        check.save()?;
+        Ok(check)
+    }
+
+    fn new(target: &config::AzureTargetConfig) -> Result<Self, String> {
         if !target.is_configured() || target.subscription_id.trim().is_empty() {
             return Err("请先绑定 Azure 订阅和目标 VM".into());
         }
         let dir = directory();
         fs::create_dir_all(&dir).map_err(|e| format!("创建公网 IP 待检查目录失败: {e}"))?;
-        let check = Self {
+        Ok(Self {
             subscription: target.subscription_id.trim().into(),
             group: target.resource_group.clone(),
             vm: target.vm_name.clone(),
@@ -42,10 +103,9 @@ impl Check {
             previous_name: target.pip_name.clone(),
             previous_address: target.last_known_ip.clone(),
             previous_guid: String::new(),
+            legacy_ips: Vec::new(),
             file: dir.join(format!("{}.json", chrono::Utc::now().timestamp_micros())),
-        };
-        check.save()?;
-        Ok(check)
+        })
     }
 
     fn save(&self) -> Result<(), String> {
@@ -91,7 +151,10 @@ impl Check {
         // Legacy Guard IPs have only the managed-by tag. An untagged address
         // must have been observed on this NIC, with its Azure resource GUID.
         if !name.eq_ignore_ascii_case(&self.previous_name) {
-            return false;
+            return managed
+                && self.legacy_ips.iter().any(|(old_name, old_ip)| {
+                    name.eq_ignore_ascii_case(old_name) && ip["ipAddress"] == *old_ip
+                });
         }
         if !self.previous_guid.is_empty() {
             return ip["resourceGuid"] == self.previous_guid;
@@ -249,7 +312,9 @@ impl Check {
         fs::remove_file(&self.file).map_err(|e| e.to_string())
     }
 
-    pub fn finish(&self, proxy: &str, keep: Option<&str>, mut log: impl FnMut(&str, &str)) {
+    /// Refresh stale billing counts after a confirmed release or successful retry.
+    pub fn finish(&self, proxy: &str, keep: Option<&str>, mut log: impl FnMut(&str, &str)) -> bool {
+        let mut changed = false;
         let result = self.run(
             keep,
             |args| {
@@ -257,12 +322,18 @@ impl Check {
                 args.extend(["--subscription", &self.subscription]);
                 azure::run_az(&args, proxy)
             },
-            |name| log("INFO", &format!("已自动释放闲置公网 IP: {name}")),
+            |name| {
+                changed = true;
+                log("INFO", &format!("已自动释放闲置公网 IP: {name}"));
+            },
         );
+        // A previous delete may have timed out *after* Azure released the address.
+        let refresh = changed || result.is_ok();
         match result {
-            Ok(()) => log("INFO", "公网 IP 检查完成，本次换 IP 无待释放地址"),
+            Ok(()) => log("INFO", "公网 IP 检查完成"),
             Err(e) => log("WARN", &format!("公网 IP 检查未完成，空闲时自动重试: {e}")),
         }
+        refresh
     }
 }
 
@@ -314,6 +385,7 @@ mod tests {
             previous_name: "old".into(),
             previous_address: "192.0.2.1".into(),
             previous_guid: "initial".into(),
+            legacy_ips: Vec::new(),
             file: dir.join("job.json"),
         }
     }
@@ -349,6 +421,97 @@ mod tests {
             .run(Some("current"), list, |_| panic!())
             .unwrap();
         assert!(!check.file.exists());
+    }
+
+    #[test]
+    fn billing_detects_extra_or_single_unbound_ips_and_defers_missing_inventory() {
+        let inventory = |allocated, unbound| Some(config::PublicIpInventory { allocated, unbound });
+        assert!(!needs_check(inventory(0, 0)));
+        assert!(!needs_check(inventory(1, 0)));
+        assert!(needs_check(inventory(1, 1)));
+        assert!(needs_check(inventory(2, 0)));
+        assert!(needs_check(inventory(2, 1)));
+        assert!(needs_check(None));
+    }
+
+    #[test]
+    fn billing_can_recover_a_legacy_guard_ip_after_a_later_swap_changed_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut check = task(dir.path());
+        let failed = |name: &str, deleted: bool| config::SwapHistoryItem {
+            timestamp: String::new(),
+            trigger: "watchdog".into(),
+            old_ip: "192.0.2.1".into(),
+            new_ip: String::new(),
+            old_pip_name: name.to_string(),
+            new_pip_name: String::new(),
+            old_pip_deleted: deleted,
+            clash_synced: false,
+            verify_latency_ms: None,
+            success: false,
+            message: "Certificate verification failed".into(),
+        };
+        check.include_legacy_failures(
+            "guard-ip",
+            vec![
+                failed("guard-ip-1231093642", false),
+                failed("guard-ip-1231093643", true),
+                failed("different-1231093642", false),
+            ],
+        );
+        assert_eq!(check.legacy_ips.len(), 1);
+        check.save().unwrap();
+        let saved = load(&check.file).unwrap();
+        let mut old = ip("guard-ip-1231093642");
+        old["tags"] = json!({"managed-by":"azureip-guard"});
+        assert!(saved.owns(&old));
+        old["ipAddress"] = json!("192.0.2.2");
+        assert!(!saved.owns(&old));
+        old["ipAddress"] = json!("192.0.2.1");
+        old["tags"] = Value::Null;
+        assert!(!saved.owns(&old));
+        old["tags"] = json!({"managed-by":"azureip-guard","azureip-guard-vm":"another"});
+        assert!(!saved.owns(&old));
+    }
+
+    #[test]
+    fn billing_rechecks_the_nic_before_cleaning_a_legacy_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut check = task(dir.path());
+        let mut orphan = ip("previous-swap");
+        orphan["tags"] = json!({"managed-by":"azureip-guard"});
+        check
+            .legacy_ips
+            .push(("previous-swap".into(), "192.0.2.1".into()));
+        let mut main = ip("current");
+        main["ipConfiguration"] = json!({"id":"nic"});
+        let mut attached = ip("other-service");
+        attached["ipConfiguration"] = json!({"id":"other-nic"});
+        let mut items = vec![main, attached, orphan.clone()];
+        let mut calls = Vec::new();
+        let mut released = Vec::new();
+        check
+            .reconcile(
+                None,
+                |args| {
+                    calls.push(args[2].to_string());
+                    match args[1..3] {
+                        ["public-ip", "list"] => Ok(json!(items).to_string()),
+                        ["nic", "show"] => Ok(nic()),
+                        ["public-ip", "show"] => Ok(orphan.to_string()),
+                        ["public-ip", "delete"] => {
+                            assert_eq!(args[6], "previous-swap");
+                            items.pop();
+                            Ok(String::new())
+                        }
+                        _ => panic!("Unexpected CLI call"),
+                    }
+                },
+                |name| released.push(name.to_owned()),
+            )
+            .unwrap();
+        assert_eq!(calls, ["list", "show", "show", "delete", "list"]);
+        assert_eq!(released, ["previous-swap"]);
     }
 
     #[test]
