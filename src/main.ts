@@ -52,6 +52,8 @@ interface BillingSnapshot {
   month_cost: number | null;
   cost_before_today: number | null;
   cost_today: number | null;
+  charges: { public_ip: number; bandwidth: number; other: number } | null;
+  public_ips: { allocated: number; unbound: number } | null;
   fixed_cost: number;
   fixed_cost_source: string;
   cost_source: string;
@@ -1195,6 +1197,9 @@ function getCostPaceMeta(b: BillingSnapshot): {
   if (b.cost_level === "bad") {
     return { label: "已超月预算", chipCls: "bad", valueCls: "bad" };
   }
+  if (b.dynamic_monthly_budget != null && b.fixed_cost > b.dynamic_monthly_budget) {
+    return { label: "固定费超预算", chipCls: "warn", valueCls: "warn" };
+  }
   if (b.cost_overspeed) {
     return { label: "消费超速", chipCls: "bad", valueCls: b.cost_level === "normal" ? "" : "warn" };
   }
@@ -1940,8 +1945,6 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
   } else if (ui.tab === "billing") {
     const b = snap.billing;
     const sym = b.currency_symbol || "$";
-    const fx = b.exchange_rate > 0 ? b.exchange_rate : 1;
-    const isUsd = (b.raw_currency || "USD").toUpperCase() === "USD";
     const billingIntervals = [
       { h: 1, l: "1H" },
       { h: 4, l: "4H" },
@@ -1996,7 +1999,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
         : `${sym} ${fmtCompactNum(b.dynamic_monthly_budget)} / 月`;
 
     const freeSrcLabel = b.traffic_free_source === "azure_api" ? "账单识别" : "默认兜底";
-    const fixedSrcLabel = b.fixed_cost_source === "azure_api" ? "账单实测" : "官方折算";
+    const fixedSrcLabel = b.fixed_cost_source === "azure_api" ? "IP 按小时计费" : "配置折算";
     const egressSrcLabel = b.egress_price_source === "azure_api" ? "账单实测" : "官方区域价";
     const egressRateText =
       b.egress_unit_price > 0
@@ -2013,7 +2016,13 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
         <div class="info-kv"><span class="k">本月使用</span><span class="v">${esc(actualCost(b.month_cost, sym))} (${srcTag(b.cost_source)})</span></div>
         <div class="info-kv"><span class="k">截至今日 0 时（UTC）</span><span class="v">${reported(b.traffic_before_today_gb, b.cost_before_today)}</span></div>
         <div class="info-kv"><span class="k">今日已上报（UTC）</span><span class="v">${reported(b.traffic_today_gb, b.cost_today)}</span></div>
-        <div class="info-kv"><span class="k">月固定支出参考</span><span class="v">${sym} ${fmtCompactNum(b.fixed_cost)} (${fixedSrcLabel})</span></div>
+        ${b.charges ? `
+          <div class="info-kv"><span class="k">已入账 · 静态公网 IPv4</span><span class="v">${esc(actualCost(b.charges.public_ip, sym))}</span></div>
+          <div class="info-kv"><span class="k">已入账 · 带宽</span><span class="v">${esc(actualCost(b.charges.bandwidth, sym))}</span></div>
+          ${b.charges.other !== 0 ? `<div class="info-kv"><span class="k">已入账 · 其他</span><span class="v">${esc(actualCost(b.charges.other, sym))}</span></div>` : ""}
+        ` : ""}
+        ${b.public_ips ? `<div class="info-kv"><span class="k">静态公网 IPv4</span><span class="v">${b.public_ips.allocated} 个 · ${b.public_ips.unbound} 个未绑定</span></div>` : ""}
+        <div class="info-kv"><span class="k">预计本月固定费</span><span class="v">${sym} ${fmtCompactNum(b.fixed_cost)} (${fixedSrcLabel})</span></div>
         <div class="info-kv"><span class="k">超额流量单价</span><span class="v">${esc(egressRateText)}</span></div>
         <div class="info-kv"><span class="k">真实余额</span><span class="v">${esc(actualCost(b.balance, sym))} (${srcTag(b.balance_source)})</span></div>
         <div class="info-kv"><span class="k">到期日</span><span class="v">${esc(b.expiry_date || "--")} (${srcTag(b.expiry_source)})</span></div>
@@ -2039,12 +2048,12 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
           b.projected_month_cost != null
             ? `${sym} ${fmtCompactNum(b.projected_month_cost)}（${
                 b.cost_projection_mode === "tiered"
-                  ? "阶梯计费折算"
-                  : `按 ${elapsedDays} 天日均折算`
+                  ? "固定费＋按量费"
+                  : "固定费＋已入账按量费"
               }）`
             : "--"
         }</span></div>
-        <div class="info-kv"><span class="k">固定费参考线</span><span class="v">${sym} ${fmtCompactNum(fixedRef)}（${fixedSrcLabel} ${sym} ${fmtCompactNum(b.fixed_cost)} + 1）</span></div>
+        <div class="info-kv"><span class="k">固定费参考线</span><span class="v">${sym} ${fmtCompactNum(fixedRef)}（固定费 + 1）</span></div>
         <div class="info-kv"><span class="k">剩余天数</span><span class="v">${esc(remDaysDesc)}</span></div>
         <div class="info-kv"><span class="k">每月可用预算</span><span class="v">${esc(budgetDetail)}</span></div>
         <div class="info-kv"><span class="k">到期可持续评估</span><span class="v">${esc(getExpiryForecast(b).headline)}</span></div>
@@ -2097,10 +2106,8 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
           <input class="text-input" id="inp-fixed-cost-usd" type="number" step="0.05" value="${d.billing.fixed_monthly_cost_usd}" placeholder="3.65" />
           <span class="field-hint">${
             b.fixed_cost_source === "azure_api"
-              ? `当前已优先采用账单实测固定支出（${sym} ${fmtCompactNum(b.fixed_cost)}/月）；无账单数据时自动按此官方兜底价（折合 ${sym} ${fmtCompactNum(d.billing.fixed_monthly_cost_usd * fx)}）计算。`
-              : isUsd
-              ? `暂无账单实测固定支出，当前按官方兜底价 $ ${fmtCompactNum(d.billing.fixed_monthly_cost_usd)}/月 计算（Standard 静态 IP 约 $3.65/月）。`
-              : `暂无账单实测固定支出，当前按官方兜底价经汇率 ${fx.toFixed(4)} 折合 ${sym} ${fmtCompactNum(d.billing.fixed_monthly_cost_usd * fx)}/月 计算。`
+              ? `按账单小时单价估算，本月固定费 ${sym} ${fmtCompactNum(b.fixed_cost)}。`
+              : `固定费按配置折算，至少计入已入账的公网 IP 费用。`
           }</span>
         </div>
         <div class="field-grid-2">

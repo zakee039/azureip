@@ -11,7 +11,8 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{
-    currency_code_to_symbol, AppConfig, AzureTargetConfig, BillingCycle, BillingSnapshot, CREATE_NO_WINDOW,
+    currency_code_to_symbol, AppConfig, AzureTargetConfig, BillCharges, BillingCycle, BillingSnapshot,
+    PublicIpInventory, CREATE_NO_WINDOW,
 };
 
 const AZURE_CLI_MSI_URL: &str = "https://aka.ms/installazurecliwindowsx64";
@@ -64,6 +65,8 @@ pub struct VmNetworkInfo {
     pub ip_config_name: String,
     pub pip_name: String,
     pub current_ip: String,
+    #[serde(skip)]
+    pub pip_resource_guid: String,
     pub sku_name: String,
     pub sku_tier: String,
     pub allocation_method: String,
@@ -824,9 +827,19 @@ pub fn inspect_vm_network(
 
     let ip_config_name = ip_cfg["name"].as_str().unwrap_or("ipconfig1").to_string();
     let pip_id = ip_cfg["publicIPAddress"]["id"].as_str().unwrap_or("");
+    if !pip_id.is_empty() && !saved.subscription_id.is_empty() {
+        let scope = format!(
+            "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/publicIPAddresses/",
+            saved.subscription_id, rg
+        );
+        if !pip_id.to_ascii_lowercase().starts_with(&scope.to_ascii_lowercase()) {
+            return Err("网卡公网 IP 不在已绑定的订阅和资源组内".into());
+        }
+    }
 
     let mut pip_name = String::new();
     let mut current_ip = String::new();
+    let mut pip_resource_guid = String::new();
     let mut sku_name = if saved.sku_name.is_empty() {
         "Standard".to_string()
     } else {
@@ -856,6 +869,7 @@ pub fn inspect_vm_network(
         )?;
         let pip_val: Value = serde_json::from_str(&pip_out).map_err(|e| format!("解析公网 IP 失败: {}", e))?;
         pip_name = pip_val["name"].as_str().unwrap_or("").to_string();
+        pip_resource_guid = pip_val["resourceGuid"].as_str().unwrap_or_default().into();
         current_ip = pip_val["ipAddress"].as_str().unwrap_or("").to_string();
         if let Some(s) = pip_val["sku"]["name"].as_str() {
             sku_name = s.to_string();
@@ -888,6 +902,7 @@ pub fn inspect_vm_network(
         ip_config_name,
         pip_name,
         current_ip,
+        pip_resource_guid,
         sku_name,
         sku_tier,
         allocation_method,
@@ -905,7 +920,7 @@ pub fn list_orphan_pips(rg: &str, direct_proxy: &str) -> Result<Vec<OrphanPipIte
     let arr: Vec<Value> = serde_json::from_str(&out).map_err(|e| format!("解析公网 IP 列表失败: {}", e))?;
     Ok(arr
         .into_iter()
-        .filter(|v| v["ipConfiguration"].is_null())
+        .filter(crate::ip_cleanup::unbound)
         .map(|v| OrphanPipItem {
             name: v["name"].as_str().unwrap_or("").to_string(),
             resource_group: v["resourceGroup"].as_str().unwrap_or("").to_string(),
@@ -962,7 +977,7 @@ fn generate_pip_name(base_prefix: &str) -> String {
 }
 
 fn create_public_ip(
-    rg: &str,
+    target: &AzureTargetConfig,
     new_name: &str,
     location: &str,
     sku_name: &str,
@@ -985,7 +1000,7 @@ fn create_public_ip(
         "public-ip".into(),
         "create".into(),
         "-g".into(),
-        rg.into(),
+        target.resource_group.clone(),
         "-n".into(),
         new_name.into(),
         "--location".into(),
@@ -1000,6 +1015,9 @@ fn create_public_ip(
         "IPv4".into(),
         "--tags".into(),
         "managed-by=azureip-guard".into(),
+        format!("azureip-guard-vm={}", target.vm_name),
+        "--subscription".into(),
+        target.subscription_id.clone(),
         "-o".into(),
         "json".into(),
     ];
@@ -1014,7 +1032,8 @@ fn create_public_ip(
     }
 
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    let out = run_az(&arg_refs, direct_proxy)?;
+    let out = run_az(&arg_refs, direct_proxy)
+        .map_err(|e| format!("创建公网 IP {new_name} 失败: {e}"))?;
     let val: Value = serde_json::from_str(&out).map_err(|e| format!("解析新建公网 IP 返回失败: {}", e))?;
     let ip = val["publicIp"]["ipAddress"]
         .as_str()
@@ -1030,6 +1049,7 @@ fn create_public_ip(
 /// Swap Azure VM Public IP. Default `delete_first` (student subscription friendly: disassociate -> delete old -> create new -> bind).
 pub fn swap_public_ip<F>(
     cfg: &AppConfig,
+    check: &mut crate::ip_cleanup::Check,
     force_even_if_stopped: bool,
     mut log_step: F,
 ) -> Result<SwapOutcome, String>
@@ -1037,17 +1057,23 @@ where
     F: FnMut(&str, &str),
 {
     let target = &cfg.azure_target;
-    if !target.is_configured() {
-        return Err("尚未选择 Azure 目标虚拟机，请先在「CLI」页绑定 VM".into());
-    }
     let proxy = cfg.azure_direct_proxy.trim();
 
-    if !target.subscription_id.trim().is_empty() {
-        let _ = run_az(&["account", "set", "--subscription", target.subscription_id.trim()], proxy);
-    }
+    run_az(&["account", "set", "--subscription", target.subscription_id.trim()], proxy)
+        .map_err(|e| format!("切换 Azure 订阅失败: {e}"))?;
+    let run_scoped = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.extend(["--subscription", target.subscription_id.as_str()]);
+        run_az(&args, proxy)
+    };
+    let release = |name: &str| {
+        run_scoped(&["network", "public-ip", "delete", "-g", &target.resource_group, "-n", name])
+            .map_err(|e| format!("删除公网 IP {name} 失败: {e}"))
+    };
 
     log_step("INFO", &format!("正在检查目标 VM ({}/{}) 网络状态...", target.resource_group, target.vm_name));
-    let net = inspect_vm_network(&target.resource_group, &target.vm_name, target, proxy)?;
+    let net = inspect_vm_network(&target.resource_group, &target.vm_name, target, proxy)
+        .map_err(|e| format!("检查目标 VM 网络失败: {e}"))?;
 
     if !force_even_if_stopped
         && !net.power_state.is_empty()
@@ -1059,6 +1085,7 @@ where
         ));
     }
 
+    check.remember_network(&net)?;
     let old_ip = net.current_ip.clone();
     let old_pip_name = net.pip_name.clone();
     let base_prefix = if !target.pip_prefix.trim().is_empty() {
@@ -1085,7 +1112,7 @@ where
         new_pip_name = generate_pip_name(&base_prefix);
         log_step("INFO", &format!("先建后删：正在申请新公网 IP ({})...", new_pip_name));
         new_ip = create_public_ip(
-            &net.resource_group,
+            target,
             &new_pip_name,
             &net.location,
             &net.sku_name,
@@ -1095,35 +1122,33 @@ where
         )?;
         log_step("INFO", &format!("已申请到新公网 IP: {} ({})，正在绑定至网卡 {}...", new_ip, new_pip_name, net.nic_name));
 
-        run_az(
-            &[
-                "network",
-                "nic",
-                "ip-config",
-                "update",
-                "-g",
-                &net.resource_group,
-                "--nic-name",
-                &net.nic_name,
-                "-n",
-                &net.ip_config_name,
-                "--public-ip-address",
-                &new_pip_name,
-                "-o",
-                "none",
-            ],
-            proxy,
-        )?;
+        run_scoped(&[
+            "network",
+            "nic",
+            "ip-config",
+            "update",
+            "-g",
+            &net.resource_group,
+            "--nic-name",
+            &net.nic_name,
+            "-n",
+            &net.ip_config_name,
+            "--public-ip-address",
+            &new_pip_name,
+            "-o",
+            "none",
+        ])
+        .map_err(|e| format!("绑定新公网 IP 失败: {e}"))?;
 
         if !old_pip_name.is_empty() {
             log_step("INFO", &format!("正在立刻释放并删除旧公网 IP ({} / {})...", old_pip_name, old_ip));
-            match delete_pip(&net.resource_group, &old_pip_name, proxy) {
+            match release(&old_pip_name) {
                 Ok(_) => {
                     old_pip_deleted = true;
                     log_step("INFO", &format!("旧公网 IP ({}) 已彻底删除", old_pip_name));
                 }
                 Err(e) => {
-                    log_step("WARN", &format!("删除旧公网 IP 失败（请稍后在「CLI」页清理）: {}", e));
+                    log_step("WARN", &format!("{e}，换 IP 后将复查"));
                 }
             }
         } else {
@@ -1139,28 +1164,26 @@ where
                     net.nic_name, old_pip_name, old_ip
                 ),
             );
-            run_az(
-                &[
-                    "network",
-                    "nic",
-                    "ip-config",
-                    "update",
-                    "-g",
-                    &net.resource_group,
-                    "--nic-name",
-                    &net.nic_name,
-                    "-n",
-                    &net.ip_config_name,
-                    "--remove",
-                    "publicIPAddress",
-                    "-o",
-                    "none",
-                ],
-                proxy,
-            )?;
+            run_scoped(&[
+                "network",
+                "nic",
+                "ip-config",
+                "update",
+                "-g",
+                &net.resource_group,
+                "--nic-name",
+                &net.nic_name,
+                "-n",
+                &net.ip_config_name,
+                "--remove",
+                "publicIPAddress",
+                "-o",
+                "none",
+            ])
+            .map_err(|e| format!("解绑旧公网 IP 失败: {e}"))?;
 
             log_step("INFO", &format!("正在立刻删除并释放旧公网 IP ({})...", old_pip_name));
-            delete_pip(&net.resource_group, &old_pip_name, proxy)?;
+            release(&old_pip_name)?;
             old_pip_deleted = true;
             log_step("INFO", &format!("旧公网 IP ({}) 已释放，等待 3 秒后申请新 IP...", old_pip_name));
             thread::sleep(Duration::from_secs(3));
@@ -1172,7 +1195,7 @@ where
         new_pip_name = generate_pip_name(&base_prefix);
         log_step("INFO", &format!("正在创建新公网 IP ({} @ {})...", new_pip_name, net.location));
         new_ip = create_public_ip(
-            &net.resource_group,
+            target,
             &new_pip_name,
             &net.location,
             &net.sku_name,
@@ -1187,11 +1210,13 @@ where
                 "WARN",
                 &format!("新分配的 IP ({}) 与旧 IP 相同，立刻释放并重试一次...", new_ip),
             );
-            let _ = delete_pip(&net.resource_group, &new_pip_name, proxy);
+            if let Err(e) = release(&new_pip_name) {
+                log_step("WARN", &format!("{e}，换 IP 后将复查"));
+            }
             thread::sleep(Duration::from_secs(5));
             new_pip_name = generate_pip_name(&base_prefix);
             new_ip = create_public_ip(
-                &net.resource_group,
+                target,
                 &new_pip_name,
                 &net.location,
                 &net.sku_name,
@@ -1205,25 +1230,23 @@ where
             "INFO",
             &format!("新公网 IP 创建成功: {} ({})，正在绑定到网卡 {}...", new_ip, new_pip_name, net.nic_name),
         );
-        run_az(
-            &[
-                "network",
-                "nic",
-                "ip-config",
-                "update",
-                "-g",
-                &net.resource_group,
-                "--nic-name",
-                &net.nic_name,
-                "-n",
-                &net.ip_config_name,
-                "--public-ip-address",
-                &new_pip_name,
-                "-o",
-                "none",
-            ],
-            proxy,
-        )?;
+        run_scoped(&[
+            "network",
+            "nic",
+            "ip-config",
+            "update",
+            "-g",
+            &net.resource_group,
+            "--nic-name",
+            &net.nic_name,
+            "-n",
+            &net.ip_config_name,
+            "--public-ip-address",
+            &new_pip_name,
+            "-o",
+            "none",
+        ])
+        .map_err(|e| format!("绑定新公网 IP 失败: {e}"))?;
     }
 
     updated_target.pip_name = new_pip_name.clone();
@@ -1231,8 +1254,10 @@ where
 
     let msg = if old_ip.is_empty() {
         format!("已创建并绑定新 IP: {}", new_ip)
-    } else {
+    } else if old_pip_deleted {
         format!("IP 已更换: {} -> {}（旧 IP 已释放）", old_ip, new_ip)
+    } else {
+        format!("IP 已更换: {} -> {}（旧 IP 待复查）", old_ip, new_ip)
     };
 
     Ok(SwapOutcome {
@@ -1348,11 +1373,72 @@ fn fetch_vm_outbound_gb(
     Err("未读取到 VM 出站流量指标".into())
 }
 
+fn standard_internet_egress(meter: &str) -> bool {
+    let name = meter.to_ascii_lowercase();
+    name.contains("data transfer out")
+        && !name.contains("intra")
+        && !name.contains("intercontinental")
+        && !name.contains("inter-")
+        && !name.contains("inter ")
+}
+
+fn static_public_ipv4(meter: &str) -> bool {
+    let name = meter.to_ascii_lowercase();
+    name.contains("public ip") && name.contains("static") && !name.contains("ipv6")
+}
+
+impl BillCharges {
+    fn add_meter(&mut self, category: &str, meter: &str, charge: f64) {
+        if static_public_ipv4(meter) {
+            self.public_ip += charge;
+        } else if category.eq_ignore_ascii_case("Bandwidth") {
+            self.bandwidth += charge;
+            if standard_internet_egress(meter) {
+                self.standard_egress += charge;
+            }
+        } else {
+            self.other += charge;
+        }
+    }
+}
+
+#[derive(Default)]
+struct MeteredBill {
+    totals: DailyTotals,
+    currency: String,
+    charges: BillCharges,
+    completed: BillCharges,
+}
+
+impl MeteredBill {
+    fn record(
+        &mut self,
+        cycle: BillingCycle,
+        date: NaiveDate,
+        charge: f64,
+        currency: &str,
+        category: &str,
+        meter: &str,
+    ) -> Result<(), String> {
+        if self.currency.is_empty() {
+            self.currency = currency.into();
+        } else if !currency.is_empty() && !self.currency.eq_ignore_ascii_case(currency) {
+            return Err("账单包含不同币种".into());
+        }
+        self.totals.record(cycle, date, charge);
+        self.charges.add_meter(category, meter, charge);
+        if cycle.includes(date) {
+            self.completed.add_meter(category, meter, charge);
+        }
+        Ok(())
+    }
+}
+
 fn fetch_month_cost_via_cost_mgmt(
     sub_id: &str,
     cycle: BillingCycle,
     direct_proxy: &str,
-) -> Result<(DailyTotals, String), String> {
+) -> Result<MeteredBill, String> {
     let url = format!(
         "https://management.azure.com/subscriptions/{}/providers/Microsoft.CostManagement/query?api-version=2023-11-01",
         sub_id
@@ -1366,6 +1452,10 @@ fn fetch_month_cost_via_cost_mgmt(
         },
         "dataset": {
             "granularity": "Daily",
+            "grouping": [
+                { "type": "Dimension", "name": "MeterCategory" },
+                { "type": "Dimension", "name": "Meter" }
+            ],
             "aggregation": {
                 "totalCost": { "name": "Cost", "function": "Sum" }
             }
@@ -1400,7 +1490,7 @@ fn fetch_month_cost_via_cost_mgmt(
     parse_daily_cost(&val, cycle)
 }
 
-fn parse_daily_cost(val: &Value, cycle: BillingCycle) -> Result<(DailyTotals, String), String> {
+fn parse_daily_cost(val: &Value, cycle: BillingCycle) -> Result<MeteredBill, String> {
     if val["properties"]["nextLink"].as_str().is_some_and(|url| !url.is_empty()) {
         return Err("每日费用数据不完整".into());
     }
@@ -1412,32 +1502,30 @@ fn parse_daily_cost(val: &Value, cycle: BillingCycle) -> Result<(DailyTotals, St
     let cost_idx = index("Cost").or_else(|| index("PreTaxCost")).ok_or("缺少费用列")?;
     let date_idx = index("UsageDate").ok_or("缺少费用日期")?;
     let currency_idx = index("Currency");
-    let mut costs = DailyTotals::default();
-    let mut currency = String::new();
+    let category_idx = index("MeterCategory").ok_or("缺少计量类别")?;
+    let meter_idx = index("Meter").or_else(|| index("MeterName")).ok_or("缺少计量表名称")?;
+    let mut bill = MeteredBill::default();
     for row in rows {
         let date = azure_record_date(&row[date_idx]).ok_or("费用日期无效")?;
         if date < cycle.start || date > cycle.today {
             continue;
         }
-        costs.record(cycle, date, row[cost_idx].as_f64().ok_or("费用无效")?);
-        if let Some(code) = currency_idx.and_then(|idx| row[idx].as_str()) {
-            if !currency.is_empty() && !currency.eq_ignore_ascii_case(code) {
-                return Err("账单包含不同币种".into());
-            }
-            currency = code.into();
-        }
+        let amount = row[cost_idx].as_f64().ok_or("费用无效")?;
+        let currency = currency_idx.and_then(|idx| row[idx].as_str()).unwrap_or("");
+        let category = row[category_idx].as_str().unwrap_or("");
+        let meter = row[meter_idx].as_str().unwrap_or("");
+        bill.record(cycle, date, amount, currency, category, meter)?;
     }
-    costs.total().ok_or("暂无账单记录")?;
-    Ok((costs, currency))
+    bill.totals.total().ok_or("暂无账单记录")?;
+    Ok(bill)
 }
 
 struct UsageDetailsInsights {
-    costs: DailyTotals,
-    currency: String,
+    bill: MeteredBill,
     detected_free_gb: Option<f64>,
     egress_unit_price_billing: Option<f64>,
     egress_unit_price_usd: Option<f64>,
-    fixed_monthly_cost_billing: Option<f64>,
+    ip_hourly_rate: Option<f64>,
 }
 
 fn snap_free_gb(v: f64) -> f64 {
@@ -1453,15 +1541,14 @@ fn parse_usage_details_insights(val: &Value, cycle: BillingCycle, base_free_gb: 
         .as_array()
         .ok_or_else(|| "usageDetails 无数据".to_string())?;
 
-    let mut costs = DailyTotals::default();
-    let mut currency = String::new();
+    let mut bill = MeteredBill::default();
     let mut extra_free_gb = 0.0f64;
     let mut std_free_gb = 0.0f64;
     let mut paid_egress_gb = 0.0f64;
     let mut paid_egress_cost_billing = 0.0f64;
     let mut paid_egress_usd_weighted = 0.0f64;
-    let mut non_bw_cost_billing = 0.0f64;
-    let mut non_bw_dates = std::collections::HashSet::new();
+    let mut ip_hours = 0.0;
+    let mut ip_cost = 0.0;
 
     for item in items {
         let p = &item["properties"];
@@ -1489,26 +1576,17 @@ fn parse_usage_details_insights(val: &Value, cycle: BillingCycle, base_free_gb: 
             .as_str()
             .or_else(|| p["meterDetails"]["meterName"].as_str())
             .unwrap_or("");
-        costs.record(cycle, date, c);
-        if let Some(cur) = p["billingCurrencyCode"].as_str().or_else(|| p["currency"].as_str()) {
-            if !currency.is_empty() && !currency.eq_ignore_ascii_case(cur) {
-                return Err("账单包含不同币种".into());
-            }
-            currency = cur.to_string();
-        }
+        let currency = p["billingCurrencyCode"].as_str().or_else(|| p["currency"].as_str()).unwrap_or("");
+        bill.record(cycle, date, c, currency, cat, name)?;
 
-        // Partial charges count toward spend, never toward the recurring daily rate.
+        // Partial charges count toward spend, never toward the unit price.
         if date == cycle.today {
             continue;
         }
         if cat.eq_ignore_ascii_case("Bandwidth") {
-            let name_lc = name.to_ascii_lowercase();
-            let is_std_egress = name_lc.contains("data transfer out")
-                && !name_lc.contains("intra")
-                && !name_lc.contains("inter");
-            if is_std_egress && qty > 0.0 {
+            if standard_internet_egress(name) && qty > 0.0 {
                 if unit_price <= 0.0 && c <= 0.0001 {
-                    if name_lc.contains("free") {
+                    if name.to_ascii_lowercase().contains("free") {
                         extra_free_gb += qty;
                     } else {
                         std_free_gb += qty;
@@ -1519,9 +1597,12 @@ fn parse_usage_details_insights(val: &Value, cycle: BillingCycle, base_free_gb: 
                     paid_egress_usd_weighted += unit_price * qty;
                 }
             }
-        } else if c > 0.0 {
-            non_bw_cost_billing += c;
-            non_bw_dates.insert(date);
+        } else if static_public_ipv4(name) && c > 0.0 && qty > 0.0 {
+            let unit = p["unitOfMeasure"].as_str().unwrap_or("").to_ascii_lowercase();
+            if unit.is_empty() || unit.contains("hour") {
+                ip_hours += qty;
+                ip_cost += c;
+            }
         }
     }
 
@@ -1547,22 +1628,13 @@ fn parse_usage_details_insights(val: &Value, cycle: BillingCycle, base_free_gb: 
             (None, None)
         };
 
-    // Require two distinct billing dates before estimating the recurring daily rate.
-    let fixed_days = non_bw_dates.len();
-    let fixed_monthly_cost_billing = if non_bw_cost_billing > 0.0 && fixed_days >= 2 {
-        Some(((non_bw_cost_billing / fixed_days as f64) * f64::from(cycle.days) * 100.0).round() / 100.0)
-    } else {
-        None
-    };
-
-    costs.total().ok_or("暂无账单记录")?;
+    bill.totals.total().ok_or("暂无账单记录")?;
     Ok(UsageDetailsInsights {
-        costs,
-        currency,
+        bill,
+        ip_hourly_rate: (ip_hours > 0.0).then(|| ip_cost / ip_hours),
         detected_free_gb,
         egress_unit_price_billing,
         egress_unit_price_usd,
-        fixed_monthly_cost_billing,
     })
 }
 
@@ -1752,6 +1824,45 @@ fn probe_student_balance_and_expiry(direct_proxy: &str) -> CreditProbeOutcome {
     }
 }
 
+fn public_ip_inventory(items: &[Value]) -> PublicIpInventory {
+    let mut counts = PublicIpInventory { allocated: 0, unbound: 0 };
+    for ip in items {
+        let version = ip.get("publicIPAddressVersion").unwrap_or(&ip["publicIpAddressVersion"]);
+        let allocation = ip.get("publicIPAllocationMethod").unwrap_or(&ip["publicIpAllocationMethod"]);
+        if version != "IPv4" || allocation != "Static"
+            || ip["ipAddress"].as_str().is_none_or(str::is_empty)
+            || ip["publicIpPrefix"].is_object() || ip["publicIPPrefix"].is_object()
+        {
+            continue;
+        }
+        counts.allocated += 1;
+        if crate::ip_cleanup::unbound(ip) {
+            counts.unbound += 1;
+        }
+    }
+    counts
+}
+
+fn fetch_public_ip_inventory(sub_id: &str, proxy: &str) -> Option<PublicIpInventory> {
+    let out = run_az(&["network", "public-ip", "list", "--subscription", sub_id, "-o", "json"], proxy).ok()?;
+    let ips: Vec<Value> = serde_json::from_str(&out).ok()?;
+    Some(public_ip_inventory(&ips))
+}
+
+fn project_ip_charges(
+    cycle: BillingCycle,
+    prior: f64,
+    through: Option<NaiveDate>,
+    hourly: f64,
+    active: u32,
+) -> f64 {
+    // Charges already incurred during IP rotations stay on the bill.
+    let covered = cycle.covered_days(through);
+    let remaining_hours = f64::from(cycle.days - covered) * 24.0;
+    let forecast = prior + remaining_hours * hourly * f64::from(active);
+    (forecast * 100.0).round() / 100.0
+}
+
 pub fn fetch_billing_and_traffic(
     cfg: &AppConfig,
     logged_in: bool,
@@ -1775,6 +1886,10 @@ pub fn fetch_billing_and_traffic(
         traffic_source: "none".into(),
         month_cost: None,
         cost_before_today: None,
+        charges: None,
+        charges_before_today: None,
+        public_ips: None,
+        ip_hourly_rate: None,
         cost_today: None,
         traffic_before_today_gb: None,
         traffic_today_gb: None,
@@ -1889,7 +2004,6 @@ pub fn fetch_billing_and_traffic(
     }
 
     // Daily Cost Management rows can arrive before the corresponding usage details.
-    let mut detected_fixed_billing = None;
     let usage = fetch_usage_details_insights(sub_id, cycle, bcfg.free_traffic_gb, proxy).ok();
     let daily = fetch_month_cost_via_cost_mgmt(sub_id, cycle, proxy);
     if let Some(ins) = &usage {
@@ -1904,17 +2018,18 @@ pub fn fetch_billing_and_traffic(
         if let Some(rate_usd) = ins.egress_unit_price_usd {
             snap.egress_unit_price_usd = rate_usd;
         }
-        detected_fixed_billing = ins.fixed_monthly_cost_billing;
     }
 
-    let bill = match (daily, usage) {
-        (Ok((costs, currency)), _) => Some((costs, currency, "cost_api")),
-        (Err(_), Some(ins)) => Some((ins.costs, ins.currency, "usage_api")),
-        (Err(_), None) => None,
+    let bill = match &daily {
+        Ok(bill) => Some((bill, "cost_api")),
+        Err(_) => usage.as_ref().map(|ins| (&ins.bill, "usage_api")),
     };
-    if let Some((costs, currency, source)) = bill {
+    if let Some((bill, source)) = bill {
+        let MeteredBill { totals: costs, currency, charges, completed } = bill;
+        snap.charges = Some(*charges);
+        snap.charges_before_today = costs.before_today.map(|_| *completed);
         if !currency.is_empty() {
-            snap.raw_currency = currency;
+            snap.raw_currency.clone_from(currency);
             snap.currency_symbol = currency_code_to_symbol(&snap.raw_currency);
         }
         snap.cost_through = costs.through;
@@ -1964,19 +2079,27 @@ pub fn fetch_billing_and_traffic(
         }
     }
 
-    if let Some(real_fixed) = detected_fixed_billing {
-        snap.fixed_cost = real_fixed;
+    // Keep the measured unit price across cycle boundaries, never the previous
+    // month's total. A new allocation count can change the forecast immediately.
+    let previous = same_sub_prev.filter(|p| p.raw_currency.eq_ignore_ascii_case(&snap.raw_currency));
+    snap.ip_hourly_rate = usage.as_ref()
+        .filter(|ins| ins.bill.currency.eq_ignore_ascii_case(&snap.raw_currency))
+        .and_then(|ins| ins.ip_hourly_rate)
+        .or_else(|| previous.and_then(|p| p.ip_hourly_rate));
+    snap.public_ips = fetch_public_ip_inventory(sub_id, proxy);
+    let prior_ip = snap.charges_before_today.map_or(0.0, |charges| charges.public_ip);
+    if let (Some(rate), Some(ips)) = (snap.ip_hourly_rate, snap.public_ips) {
+        snap.fixed_cost = project_ip_charges(cycle, prior_ip, snap.cost_through, rate, ips.allocated);
         snap.fixed_cost_source = "azure_api".into();
-    } else if let Some(p) = same_sub_prev.filter(|p| {
-        p.fixed_cost_source == "azure_api"
-            && p.cycle_days > 0
-            && p.fixed_cost > 0.0
-            && p.raw_currency.eq_ignore_ascii_case(&snap.raw_currency)
+    } else if let Some(p) = previous.filter(|p| {
+        p.fixed_cost_source == "azure_api" && p.ip_hourly_rate.is_some()
+            && p.cycle_start == Some(cycle.start) && snap.public_ips.is_none()
     }) {
-        snap.fixed_cost = (p.fixed_cost / f64::from(p.cycle_days) * f64::from(cycle.days) * 100.0).round() / 100.0;
+        snap.fixed_cost = p.fixed_cost;
         snap.fixed_cost_source = "azure_api".into();
     } else {
-        snap.fixed_cost = (bcfg.fixed_monthly_cost_usd.max(0.0) * effective_fx * 100.0).round() / 100.0;
+        let fallback = bcfg.fixed_monthly_cost_usd.max(0.0) * effective_fx;
+        snap.fixed_cost = (fallback.max(prior_ip) * 100.0).round() / 100.0;
         snap.fixed_cost_source = if snap.raw_currency.eq_ignore_ascii_case("USD") {
             "usd".into()
         } else {
@@ -2002,6 +2125,57 @@ mod tests {
     }
 
     #[test]
+    fn costs_reconcile_by_meter_without_multiplying_ip_rotations() {
+        let cycle = BillingCycle::new(NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(), 1);
+        let cost = serde_json::json!({"properties":{
+            "columns":[{"name":"Cost"},{"name":"UsageDate"},{"name":"MeterCategory"},{"name":"Meter"},{"name":"Currency"}],
+            "rows":[
+                [1.62755979,20270101,"Virtual Network","Standard IPv4 Static Public IP","CNY"],
+                [0.00035646,20270101,"Bandwidth","Intra Continent Data Transfer Out","CNY"],
+                [0.0,20270101,"Bandwidth","Standard Data Transfer Out - Free","CNY"],
+                [0.133443,20270102,"Virtual Network","Standard IPv4 Static Public IP","CNY"],
+                [0.01,20270102,"Bandwidth","Standard Data Transfer Out","CNY"],
+                [0.31,20270102,"Storage","LRS Disk","CNY"]
+            ]
+        }});
+        let bill = parse_daily_cost(&cost, cycle).unwrap();
+        assert!((bill.charges.public_ip - 1.76100279).abs() < 1e-9);
+        assert!((bill.charges.bandwidth - 0.01035646).abs() < 1e-9);
+        assert_eq!(bill.charges.other, 0.31);
+        assert_eq!(bill.charges.standard_egress, 0.01);
+        assert_eq!(bill.completed.other, 0.0);
+        assert_eq!(bill.completed.standard_egress, 0.0);
+        assert_eq!(bill.completed.public_ip, 1.62755979);
+        let sum = bill.charges.public_ip + bill.charges.bandwidth + bill.charges.other;
+        assert!((bill.totals.total().unwrap() - sum).abs() < 1e-9);
+
+        let sample = serde_json::json!({"value":[
+            {"properties":{"date":"2027-01-01","meterName":"Standard IPv4 Static Public IP",
+                "quantity":24.0,"costInBillingCurrency":0.80064,"unitOfMeasure":"1 Hour"}},
+            {"properties":{"date":"2027-01-01","meterName":"Standard IPv4 Static Public IP",
+                "quantity":24.786,"costInBillingCurrency":0.82686096,"unitOfMeasure":"1 Hour"}},
+            {"properties":{"date":"2027-01-01","meterName":"Premium Disk","quantity":1.0,"cost":3.0}},
+            {"properties":{"date":"2027-01-02","meterName":"Standard IPv4 Static Public IP",
+                "quantity":1.0,"costInBillingCurrency":7.0,"unitOfMeasure":"1 Hour"}}
+        ]});
+        let usage = parse_usage_details_insights(&sample, cycle, 100.0).unwrap();
+        let rate = usage.ip_hourly_rate.unwrap();
+        assert!((rate - 0.03336).abs() < 0.000001);
+        let ips = public_ip_inventory(&serde_json::json!([
+            {"publicIPAddressVersion":"IPv4","publicIPAllocationMethod":"Static","ipAddress":"192.0.2.1","ipConfiguration":{}},
+            {"publicIPAddressVersion":"IPv4","publicIPAllocationMethod":"Static","ipAddress":"192.0.2.2"},
+            {"publicIPAddressVersion":"IPv6","publicIPAllocationMethod":"Static","ipAddress":"2001:db8::1"},
+            {"publicIPAddressVersion":"IPv4","publicIPAllocationMethod":"Dynamic","ipAddress":"192.0.2.3"}
+        ]).as_array().unwrap());
+        assert_eq!(ips.allocated, 2);
+        assert_eq!(ips.unbound, 1);
+        let charge = |count| project_ip_charges(cycle, bill.completed.public_ip, bill.totals.through, rate, count);
+        assert_eq!(charge(2), 49.67);
+        assert_eq!(charge(1), 25.65);
+        assert_eq!(charge(0), 1.63);
+    }
+
+    #[test]
     fn partial_days_are_visible_but_excluded_from_daily_averages() {
         let cycle = BillingCycle::new(NaiveDate::from_ymd_opt(2027, 1, 4).unwrap(), 1);
         let monitor = serde_json::json!({"value":[{"timeseries":[{"data":[
@@ -2023,47 +2197,47 @@ mod tests {
             {"properties":{"usageStart":"2026-12-31","cost":5.0}}
         ]});
         let ins = parse_usage_details_insights(&usage, cycle, 100.0).unwrap();
-        assert_eq!(ins.costs.before_today, Some(1.63));
-        assert_eq!(ins.costs.today, Some(0.13));
-        assert_eq!(ins.costs.through, Some(cycle.start));
-        assert_eq!(ins.fixed_monthly_cost_billing, None);
+        assert_eq!(ins.bill.totals.before_today, Some(1.63));
+        assert_eq!(ins.bill.totals.today, Some(0.13));
+        assert_eq!(ins.bill.totals.through, Some(cycle.start));
+        assert_eq!(ins.ip_hourly_rate, None);
 
         let cost = serde_json::json!({"properties":{
-            "columns":[{"name":"UsageDate"},{"name":"Cost"},{"name":"Currency"}],
-            "rows":[[20270101,1.63,"CNY"],[20270104,0.13,"CNY"],[20261231,9.8,"CNY"]]
+            "columns":[{"name":"UsageDate"},{"name":"Cost"},{"name":"Currency"},{"name":"MeterCategory"},{"name":"Meter"}],
+            "rows":[[20270101,1.63,"CNY","Virtual Network","Standard IPv4 Static Public IP"],[20270104,0.13,"CNY","Virtual Network","Standard IPv4 Static Public IP"],[20261231,9.8,"CNY","Virtual Network","Standard IPv4 Static Public IP"]]
         }});
-        let (daily, currency) = parse_daily_cost(&cost, cycle).unwrap();
-        assert_eq!(currency, "CNY");
-        assert_eq!(daily, ins.costs);
+        let daily = parse_daily_cost(&cost, cycle).unwrap().totals;
+        assert_eq!(parse_daily_cost(&cost, cycle).unwrap().currency, "CNY");
+        assert_eq!(daily, ins.bill.totals);
         assert!((daily.total().unwrap() - 1.76).abs() < 1e-9);
         let first = BillingCycle::new(cycle.start, 1);
         let first_traffic = outbound_gb(&monitor, first).unwrap();
         assert_eq!(first_traffic.total(), Some(1.0));
         assert!(first_traffic.through.is_none());
-        let (first_cost, _) = parse_daily_cost(&cost, first).unwrap();
+        let first_cost = parse_daily_cost(&cost, first).unwrap().totals;
         assert_eq!(first_cost.today, Some(1.63));
         assert!(first_cost.through.is_none());
-        assert_eq!(parse_usage_details_insights(&usage, first, 100.0).unwrap().costs, first_cost);
+        assert_eq!(parse_usage_details_insights(&usage, first, 100.0).unwrap().bill.totals, first_cost);
     }
 
     #[test]
     fn daily_cost_separates_zero_unreported_and_refunds() {
         let cycle = BillingCycle::new(NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(), 1);
         let mut cost = serde_json::json!({"properties":{
-            "columns":[{"name":"Cost"},{"name":"UsageDate"},{"name":"Currency"}],
-            "rows":[[1.62791625348535,20270101,"CNY"]]
+            "columns":[{"name":"Cost"},{"name":"UsageDate"},{"name":"Currency"},{"name":"MeterCategory"},{"name":"Meter"}],
+            "rows":[[1.62791625348535,20270101,"CNY","Virtual Network","Standard IPv4 Static Public IP"]]
         }});
-        let (prior_only, _) = parse_daily_cost(&cost, cycle).unwrap();
+        let prior_only = parse_daily_cost(&cost, cycle).unwrap().totals;
         assert_eq!(prior_only.today, None);
         assert_eq!(prior_only.total(), prior_only.before_today);
-        cost["properties"]["rows"].as_array_mut().unwrap().push(serde_json::json!([0.0,20270102,"CNY"]));
-        let (zero, _) = parse_daily_cost(&cost, cycle).unwrap();
+        cost["properties"]["rows"].as_array_mut().unwrap().push(serde_json::json!([0.0,20270102,"CNY","Virtual Network","Standard IPv4 Static Public IP"]));
+        let zero = parse_daily_cost(&cost, cycle).unwrap().totals;
         assert_eq!(zero.today, Some(0.0));
-        cost["properties"]["rows"][1] = serde_json::json!([0.133444718025684,20270102,"CNY"]);
-        let (current, _) = parse_daily_cost(&cost, cycle).unwrap();
+        cost["properties"]["rows"][1] = serde_json::json!([0.133444718025684,20270102,"CNY","Virtual Network","Standard IPv4 Static Public IP"]);
+        let current = parse_daily_cost(&cost, cycle).unwrap().totals;
         assert_eq!((current.total().unwrap() * 100.0).round(), 176.0);
-        cost["properties"]["rows"].as_array_mut().unwrap().push(serde_json::json!([-0.04,20270102,"CNY"]));
-        let (refund, _) = parse_daily_cost(&cost, cycle).unwrap();
+        cost["properties"]["rows"].as_array_mut().unwrap().push(serde_json::json!([-0.04,20270102,"CNY","Virtual Network","Standard IPv4 Static Public IP"]));
+        let refund = parse_daily_cost(&cost, cycle).unwrap().totals;
         assert_eq!((refund.total().unwrap() * 100.0).round(), 172.0);
         assert_eq!(refund.before_today, prior_only.before_today);
 
@@ -2072,7 +2246,7 @@ mod tests {
             {"properties":{"date":"2027-01-02","cost":0.13}}
         ]});
         let info = parse_usage_details_insights(&usage, cycle, 100.0).unwrap();
-        assert!(info.fixed_monthly_cost_billing.is_none());
+        assert!(info.ip_hourly_rate.is_none());
     }
 
     #[test]
@@ -2138,11 +2312,11 @@ mod tests {
         });
 
         let ins = parse_usage_details_insights(&sample, december_cycle(), 100.0).unwrap();
-        assert_eq!(ins.currency, "CNY");
+        assert_eq!(ins.bill.currency, "CNY");
         assert_eq!(ins.detected_free_gb, Some(115.0));
         assert!((ins.egress_unit_price_usd.unwrap() - 0.12).abs() < 1e-4);
         assert!((ins.egress_unit_price_billing.unwrap() - 0.7997).abs() < 1e-3);
-        assert_eq!(ins.fixed_monthly_cost_billing, Some(24.8));
+        assert_eq!(ins.ip_hourly_rate, Some(0.8 / 24.0));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 mod azure;
 mod clash;
 mod config;
+mod ip_cleanup;
 mod subscription;
 mod updater;
 
@@ -378,11 +379,20 @@ fn execute_full_swap(
         return Err("当前已有换 IP 任务正在执行中".into());
     }
 
+    // Serialize swaps, idle retries and manual deletes. Never hold SharedState
+    // across an Azure CLI call.
+    let _ip_guard = ip_cleanup::IP_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
     let effective_direct = ensure_direct_proxy_ready(app, inner);
     let cfg_snapshot = {
-        let mut g = inner.lock().map_err(|_| "状态锁异常")?;
+        let Ok(mut g) = inner.lock() else {
+            swapping_flag.store(false, Ordering::SeqCst);
+            return Err("状态锁异常".into());
+        };
         g.watchdog_state = "swapping".into();
         let mut c = g.config.clone();
+        if c.azure_target.subscription_id.is_empty() {
+            c.azure_target.subscription_id.clone_from(&g.az_account.subscription_id);
+        }
         c.azure_direct_proxy = effective_direct;
         c
     };
@@ -390,11 +400,16 @@ fn execute_full_swap(
 
     let inner_log = inner.clone();
     let app_log = app.clone();
-    let swap_res = azure::swap_public_ip(&cfg_snapshot, force_even_if_stopped, move |lvl, msg| {
-        push_log(&inner_log, lvl, msg);
-        emit_state_changed(&app_log);
-    });
+    let mut check = ip_cleanup::Check::begin(&cfg_snapshot.azure_target);
+    let swap_res = match &mut check {
+        Ok(task) => azure::swap_public_ip(&cfg_snapshot, task, force_even_if_stopped, move |lvl, msg| {
+            push_log(&inner_log, lvl, msg);
+            emit_state_changed(&app_log);
+        }),
+        Err(e) => Err(e.clone()),
+    };
 
+    let active_pip = swap_res.as_ref().ok().map(|outcome| outcome.new_pip_name.clone());
     let ts_full = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let ts_short = Local::now().format("%H:%M:%S").to_string();
     let mut subscription_ip = None;
@@ -550,6 +565,12 @@ fn execute_full_swap(
         }
     };
 
+    // Always reconcile, even when Azure CLI failed after mutating a resource.
+    if let Ok(task) = check {
+        task.finish(&cfg_snapshot.azure_direct_proxy, active_pip.as_deref(), |lvl, message| {
+            push_log(inner, lvl, message);
+        });
+    }
     swapping_flag.store(false, Ordering::SeqCst);
     emit_state_changed(app);
     if let Some(ip) = subscription_ip {
@@ -1269,6 +1290,7 @@ async fn cleanup_orphan_pip(
 ) -> Result<String, String> {
     let inner = state.inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _ip_guard = ip_cleanup::IP_OPERATIONS.try_lock().map_err(|_| "公网 IP 正在变更或检查中")?;
         let proxy = {
             let g = inner.lock().map_err(|_| "状态锁异常")?;
             g.config.azure_direct_proxy.clone()
@@ -1749,6 +1771,45 @@ fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 // ========================== Background Watchdog ==========================
+
+fn spawn_ip_cleanup_retries(
+    inner: Arc<Mutex<SharedState>>,
+    swapping: Arc<AtomicBool>,
+) {
+    // Independent of the watchdog interval, cooldown and daily swap limit.
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(60));
+        for path in ip_cleanup::pending_files() {
+            if swapping.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(_guard) = ip_cleanup::IP_OPERATIONS.try_lock() else {
+                break;
+            };
+            // A swap may have completed between reading the directory and acquiring the lock.
+            if !path.is_file() {
+                continue;
+            }
+            let proxy = match inner.lock() {
+                Ok(g) if g.az_account.logged_in
+                    && !matches!(g.watchdog_state.as_str(), "probing" | "retrying" | "swapping") =>
+                {
+                    g.config.azure_direct_proxy.clone()
+                }
+                _ => break,
+            };
+            let proxy = if proxy.is_empty() || clash::is_proxy_reachable(&proxy) {
+                proxy
+            } else {
+                String::new()
+            };
+            match ip_cleanup::load(&path) {
+                Ok(check) => check.finish(&proxy, None, |level, msg| push_log(&inner, level, msg)),
+                Err(e) => push_log(&inner, "WARN", &format!("读取公网 IP 待检查任务失败: {e}")),
+            }
+        }
+    });
+}
 
 fn spawn_watchdog_thread(
     app: AppHandle,
@@ -2321,6 +2382,7 @@ pub fn run() {
                 }
             });
 
+            spawn_ip_cleanup_retries(shared_setup.clone(), swapping_setup.clone());
             spawn_watchdog_thread(app.handle().clone(), shared_setup, swapping_setup);
             Ok(())
         })

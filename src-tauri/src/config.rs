@@ -114,6 +114,27 @@ impl Default for BillingConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct BillCharges {
+    pub public_ip: f64,
+    pub bandwidth: f64,
+    pub other: f64,
+    // Subset of bandwidth subject to the standard outbound allowance.
+    pub standard_egress: f64,
+}
+
+impl BillCharges {
+    fn outside_allowance(&self) -> f64 {
+        self.other + self.bandwidth - self.standard_egress
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PublicIpInventory {
+    pub allocated: u32,
+    pub unbound: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BillingSnapshot {
@@ -127,6 +148,10 @@ pub struct BillingSnapshot {
     pub month_cost: Option<f64>,
     pub cost_before_today: Option<f64>,
     pub cost_today: Option<f64>,
+    pub charges: Option<BillCharges>,
+    pub charges_before_today: Option<BillCharges>,
+    pub public_ips: Option<PublicIpInventory>,
+    pub ip_hourly_rate: Option<f64>,
     pub fixed_cost: f64,
     pub fixed_cost_source: String,   // "azure_api" | "fx_converted" | "usd"
     pub cost_source: String,         // "cost_api" | "usage_api" | "none"
@@ -153,7 +178,7 @@ pub struct BillingSnapshot {
     pub projected_month_traffic_gb: Option<f64>,
     pub budget_monthly_traffic_gb: Option<f64>,
     pub projected_month_cost: Option<f64>,
-    pub cost_projection_mode: String, // "tiered" | "linear" | "none"
+    pub cost_projection_mode: String, // "tiered" | "baseline" | "none"
     pub dynamic_monthly_budget: Option<f64>,
     pub estimated_runway_days: Option<i64>,
     pub estimated_exhaust_date: String,
@@ -363,6 +388,11 @@ pub fn apply_billing_config_defaults(snap: &mut BillingSnapshot, cfg: &BillingCo
     } else {
         1.0
     };
+    // Earlier snapshots inferred a monthly fee from the entire invoice.
+    if snap.month_cost.is_some() && snap.charges.is_none() {
+        snap.updated_epoch = 0;
+        snap.fixed_cost_source.clear();
+    }
     if snap.fixed_cost_source != "azure_api" {
         let base_usd = cfg.fixed_monthly_cost_usd.max(0.0);
         snap.fixed_cost = (base_usd * fx * 100.0).round() / 100.0;
@@ -439,7 +469,7 @@ impl BillingCycle {
         (self.start..self.today).contains(&date)
     }
 
-    fn covered_days(&self, through: Option<NaiveDate>) -> u32 {
+    pub fn covered_days(&self, through: Option<NaiveDate>) -> u32 {
         through.filter(|date| self.includes(*date))
             .map(|date| (date - self.start).num_days() as u32 + 1)
             .unwrap_or(0)
@@ -461,6 +491,9 @@ pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig
         snap.traffic_used_gb = None;
         snap.month_cost = None;
         snap.cost_before_today = None;
+        snap.charges = None;
+        snap.charges_before_today = None;
+        snap.public_ips = None;
         snap.cost_today = None;
         snap.traffic_before_today_gb = None;
         snap.traffic_today_gb = None;
@@ -476,6 +509,7 @@ pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig
         snap.cost_today = None;
         snap.traffic_today_gb = None;
         snap.month_cost = snap.cost_before_today;
+        snap.charges = snap.charges_before_today;
         snap.traffic_used_gb = snap.traffic_before_today_gb;
     }
     snap.cycle_start = Some(cycle.start);
@@ -528,12 +562,16 @@ pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig
     } else {
         100.0
     };
+    // Keep posted one-off charges once. Standard egress is already priced by
+    // the allowance calculation and must not be counted again.
+    let prior = snap.charges_before_today.unwrap_or_default();
+    let base_cost = snap.fixed_cost.max(0.0) + prior.outside_allowance();
     snap.budget_monthly_traffic_gb = match snap.dynamic_monthly_budget {
         Some(c) if c.is_finite() => {
             if c <= 0.0 {
                 Some(0.0)
             } else {
-                let extra_budget = (c - snap.fixed_cost.max(0.0)).max(0.0);
+                let extra_budget = (c - base_cost).max(0.0);
                 let extra_gb = if per_gb_cost > 0.0 {
                     extra_budget / per_gb_cost
                 } else {
@@ -545,37 +583,21 @@ pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig
         _ => None,
     };
 
-    let a_linear = cycle.project(snap.cost_before_today, elapsed);
-    let a_tiered = match snap.projected_month_traffic_gb {
-        Some(proj_gb) if proj_gb.is_finite() => {
-            let excess_proj = (proj_gb - free_gb).max(0.0);
-            Some(snap.fixed_cost.max(0.0) + excess_proj * per_gb_cost)
-        }
-        _ => None,
+    // A free tier makes an average of the whole invoice misleading, especially
+    // during IP rotations. Only charge for projected GB beyond the allowance.
+    let projected_egress = snap.projected_month_traffic_gb
+        .map(|gb| (gb - free_gb).max(0.0) * per_gb_cost);
+    let projection = if let Some(egress) = projected_egress {
+        snap.cost_projection_mode = "tiered".into();
+        Some(base_cost + egress.max(prior.standard_egress))
+    } else if elapsed > 0 && snap.cost_before_today.is_some() {
+        snap.cost_projection_mode = "baseline".into();
+        Some(base_cost + prior.standard_egress)
+    } else {
+        snap.cost_projection_mode = "none".into();
+        None
     };
-    match (a_linear, a_tiered) {
-        (Some(lin), Some(tier)) => {
-            if tier >= lin {
-                snap.projected_month_cost = Some((tier * 100.0).round() / 100.0);
-                snap.cost_projection_mode = "tiered".into();
-            } else {
-                snap.projected_month_cost = Some((lin * 100.0).round() / 100.0);
-                snap.cost_projection_mode = "linear".into();
-            }
-        }
-        (Some(lin), None) => {
-            snap.projected_month_cost = Some((lin * 100.0).round() / 100.0);
-            snap.cost_projection_mode = "linear".into();
-        }
-        (None, Some(tier)) => {
-            snap.projected_month_cost = Some((tier * 100.0).round() / 100.0);
-            snap.cost_projection_mode = "tiered".into();
-        }
-        _ => {
-            snap.projected_month_cost = None;
-            snap.cost_projection_mode = "none".into();
-        }
-    }
+    snap.projected_month_cost = projection.map(|value| (value * 100.0).round() / 100.0);
 
     match (snap.balance, snap.projected_month_cost) {
         (Some(bal), Some(a)) if bal.is_finite() && a.is_finite() => {
@@ -874,7 +896,7 @@ mod tests {
         let jan2 = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
         through_yesterday(&mut snap, &cfg, jan2);
         assert_eq!(snap.projected_month_traffic_gb, Some(74.09));
-        assert_eq!(snap.projected_month_cost, Some(50.53));
+        assert_eq!(snap.projected_month_cost, Some(24.11));
 
         // On Jan 4 traffic includes Jan 3, costs and their cached denominator still end Jan 1.
         let jan4 = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
@@ -883,13 +905,13 @@ mod tests {
         snap.traffic_before_today_gb = Some(6.0);
         recompute_billing_pace_at(&mut snap, &cfg, jan4);
         assert_eq!(snap.projected_month_traffic_gb, Some(62.0));
-        assert_eq!(snap.projected_month_cost, Some(50.53));
+        assert_eq!(snap.projected_month_cost, Some(24.11));
         assert_eq!(snap.cycle_elapsed_days, 1);
 
         for (year, month, days) in [(2027, 2, 28), (2028, 2, 29), (2027, 4, 30), (2027, 12, 31)] {
             let date = NaiveDate::from_ymd_opt(year, month, days).unwrap();
             let mut s = make_snap(Some(2.0 * (days - 1) as f64), 115.0,
-                Some((days - 1) as f64), 0.0, Some(100.0), "");
+                Some((days - 1) as f64), days as f64, Some(100.0), "");
             through_yesterday(&mut s, &cfg, date);
             assert_eq!(s.projected_month_traffic_gb, Some(2.0 * days as f64));
             assert_eq!(s.projected_month_cost, Some(days as f64));
@@ -930,7 +952,7 @@ mod tests {
         through_yesterday(&mut s, &cfg, today);
         assert_eq!(s.month_cost, Some(1.76));
         assert_eq!(s.traffic_used_gb, Some(5.39));
-        assert_eq!(s.projected_month_cost, Some(50.53));
+        assert_eq!(s.projected_month_cost, Some(24.11));
         assert_eq!(s.projected_month_traffic_gb, Some(74.09));
 
         let tomorrow = today.succ_opt().unwrap();
@@ -954,7 +976,7 @@ mod tests {
     #[test]
     fn custom_cycle_crosses_year_and_resets_on_billing_day() {
         let cfg = BillingConfig { traffic_billing_day: 15, ..Default::default() };
-        let mut snap = make_snap(Some(18.0), 115.0, Some(18.0), 0.0, None, "");
+        let mut snap = make_snap(Some(18.0), 115.0, Some(18.0), 31.0, None, "");
         snap.cost_source = "cost_api".into();
         through_yesterday(&mut snap, &cfg, NaiveDate::from_ymd_opt(2027, 1, 2).unwrap());
         assert_eq!(snap.cycle_elapsed_days, 18);
@@ -969,6 +991,61 @@ mod tests {
         assert_eq!(snap.projected_month_cost, None);
         assert_eq!(snap.projected_month_traffic_gb, None);
         assert!(!snap.cost_overspeed);
+    }
+
+    #[test]
+    fn static_ip_charges_do_not_scale_with_day_one_spend() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let cfg = BillingConfig::default();
+        let mut s = make_snap(
+            Some(2.182311815), 115.0, Some(1.62791625), 25.65, Some(314.99), "2027-09-11",
+        );
+        s.charges_before_today = Some(BillCharges {
+            public_ip: 1.62755979, bandwidth: 0.00035646, ..Default::default()
+        });
+        through_yesterday(&mut s, &cfg, today);
+        assert_eq!(s.projected_month_traffic_gb, Some(67.65));
+        assert_eq!(s.projected_month_cost, Some(25.65));
+        assert_eq!(s.cost_level, "normal");
+        assert!(!s.cost_overspeed);
+        s.fixed_cost = 49.67;
+        through_yesterday(&mut s, &cfg, today);
+        assert_eq!(s.projected_month_cost, Some(49.67));
+        assert_eq!(s.cost_level, "normal");
+        assert!(!s.cost_overspeed);
+    }
+
+    #[test]
+    fn standard_egress_applies_only_above_the_allowance() {
+        let today = NaiveDate::from_ymd_opt(2027, 4, 16).unwrap();
+        let cfg = BillingConfig::default();
+        let mut s = make_snap(Some(57.5), 115.0, Some(12.0), 24.11, None, "");
+        s.egress_unit_price = 0.8;
+        through_yesterday(&mut s, &cfg, today);
+        assert_eq!(s.projected_month_traffic_gb, Some(115.0));
+        assert_eq!(s.projected_month_cost, Some(24.11));
+        s.traffic_before_today_gb = Some(58.0);
+        through_yesterday(&mut s, &cfg, today);
+        assert_eq!(s.projected_month_traffic_gb, Some(116.0));
+        assert_eq!(s.projected_month_cost, Some(24.91));
+    }
+
+    #[test]
+    fn billed_egress_is_not_charged_twice_and_missing_metrics_do_not_multiply_spend() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let cfg = BillingConfig::default();
+        let mut s = make_snap(Some(4.0), 115.0, Some(8.0), 24.11, None, "");
+        s.charges_before_today = Some(BillCharges {
+            public_ip: 0.8, bandwidth: 3.2, standard_egress: 2.0, other: 4.0,
+        });
+        through_yesterday(&mut s, &cfg, today);
+        assert_eq!(s.projected_month_cost, Some(36.51));
+        s.traffic_before_today_gb = None;
+        s.traffic_used_gb = None;
+        s.traffic_through = None;
+        recompute_billing_pace_at(&mut s, &cfg, today);
+        assert_eq!(s.projected_month_cost, Some(31.31));
+        assert_eq!(s.cost_projection_mode, "baseline");
     }
 
     #[test]
@@ -1006,8 +1083,9 @@ mod tests {
 
         let day15 = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
         let mut s_fast = make_snap(Some(20.0), 115.0, Some(22.0), 24.3, Some(330.4), "2027-09-11");
+        s_fast.charges_before_today = Some(BillCharges { other: 24.41, ..Default::default() });
         through_yesterday(&mut s_fast, &cfg, day15);
-        assert_eq!(s_fast.cost_projection_mode, "linear");
+        assert_eq!(s_fast.cost_projection_mode, "tiered");
         assert_eq!(s_fast.projected_month_cost, Some(48.71));
         assert_eq!(s_fast.cost_level, "warn");
         assert!(s_fast.cost_overspeed);
