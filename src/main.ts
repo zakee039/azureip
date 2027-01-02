@@ -44,10 +44,14 @@ interface BillingConfig {
 interface BillingSnapshot {
   subscription_id: string;
   traffic_used_gb: number | null;
+  traffic_before_today_gb: number | null;
+  traffic_today_gb: number | null;
   traffic_free_gb: number;
   traffic_free_source: string;
   traffic_source: string;
   month_cost: number | null;
+  cost_before_today: number | null;
+  cost_today: number | null;
   fixed_cost: number;
   fixed_cost_source: string;
   cost_source: string;
@@ -64,6 +68,9 @@ interface BillingSnapshot {
   updated_at: string;
   updated_epoch: number;
   status_note: string;
+  cycle_days: number;
+  cost_through: string | null;
+  traffic_through: string | null;
   cycle_elapsed_days: number;
   traffic_elapsed_days: number;
   remaining_days: number | null;
@@ -1151,6 +1158,19 @@ function fmtCompactNum(v: number): string {
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
+function actualTraffic(gb: number | null): string {
+  if (gb == null) return "--";
+  return gb > 0 && gb < 0.01 ? "<0.01G" : gb.toFixed(2) + "G";
+}
+
+function actualCost(amount: number | null, symbol: string): string {
+  if (amount == null) return "--";
+  if (amount !== 0 && Math.abs(amount) < 0.01) {
+    return symbol + (amount < 0 ? " >-0.01" : " <0.01");
+  }
+  return symbol + " " + amount.toFixed(2);
+}
+
 function splitExpiryDate(raw: string): { line1: string; line2: string } {
   const s = raw.trim();
   if (!s) return { line1: "--", line2: "" };
@@ -1169,7 +1189,7 @@ function getCostPaceMeta(b: BillingSnapshot): {
   chipCls: string;
   valueCls: string;
 } {
-  if (b.month_cost == null) {
+  if (b.month_cost == null || b.projected_month_cost == null) {
     return { label: "待刷新", chipCls: "dim", valueCls: "dim" };
   }
   if (b.cost_level === "bad") {
@@ -1212,7 +1232,7 @@ function getExpiryForecast(b: BillingSnapshot): {
   if (b.balance <= 0) {
     return { headline: "余额已耗尽", subline: `距到期还剩 ${b.remaining_days} 天`, chipCls: "bad" };
   }
-  const elapsed = b.cycle_elapsed_days > 0 ? b.cycle_elapsed_days : 1;
+  const elapsed = b.cycle_elapsed_days;
   const a = b.projected_month_cost;
   const c = b.dynamic_monthly_budget;
   if (a == null || c == null) {
@@ -1228,7 +1248,7 @@ function getExpiryForecast(b: BillingSnapshot): {
   if (elapsed < 3 && (b.month_cost == null || b.month_cost <= c)) {
     return {
       headline: `剩余 ${b.remaining_days} 天`,
-      subline: `本周期第 ${elapsed} 天，待稳定后评估`,
+      subline: `账单已覆盖 ${elapsed} 天`,
       chipCls: "dim",
     };
   }
@@ -1245,7 +1265,7 @@ function renderMetricsCard(snap: DashboardSnapshot): string {
 
   const usedGb = b.traffic_used_gb;
   const freeGb = b.traffic_free_gb || 100;
-  const trafficMain = usedGb != null ? `${fmtCompactNum(usedGb)}G` : "--";
+  const trafficMain = actualTraffic(usedGb);
   const trafficSub = `${fmtCompactNum(freeGb)}G`;
   const trafficCls =
     usedGb == null
@@ -1258,12 +1278,12 @@ function renderMetricsCard(snap: DashboardSnapshot): string {
 
   const monthCost = b.month_cost;
   const fixedCost = b.fixed_cost;
-  const costMain = monthCost != null ? `${sym} ${fmtCompactNum(monthCost)}` : "--";
-  const costSub = `${sym} ${fmtCompactNum(fixedCost)}`;
+  const costMain = actualCost(monthCost, sym);
+  const costSub = `月费 ${sym}${fmtCompactNum(fixedCost)}`;
   const pace = getCostPaceMeta(b);
   const costCls = pace.valueCls;
 
-  const balMain = b.balance != null ? `${sym} ${fmtCompactNum(b.balance)}` : "--";
+  const balMain = actualCost(b.balance, sym);
   const balSub =
     b.dynamic_monthly_budget != null ? `${sym} ${fmtCompactNum(b.dynamic_monthly_budget)}/月` : "";
   const balCls = b.balance == null ? "dim" : b.balance < 50 ? "bad" : "good";
@@ -1331,7 +1351,7 @@ function renderMetricsCard(snap: DashboardSnapshot): string {
             ${
               b.remaining_days != null && b.remaining_days > 0
                 ? `<div class="mp-sub">${
-                    b.remaining_days < 30
+                    b.remaining_days < b.cycle_days
                       ? `剩余 ${b.remaining_days} 天 · 按当前余额封顶`
                       : `按剩余 ${b.remaining_days} 天动态折算`
                   }</div>`
@@ -1930,11 +1950,10 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
       { h: 72, l: "3D" },
     ];
     const srcTag = (s: string) => {
-      if (s === "monitor") return "Azure Monitor 实时";
+      if (s === "monitor") return "Azure Monitor";
       if (s === "cost_api") return "Cost API";
       if (s === "usage_api") return "Usage API";
       if (s === "azure_api") return "Azure API";
-      if (s === "estimated") return "固定费+超额估算";
       if (s === "calibrated" || s === "config") return "本地校准/配置";
       return "未获取";
     };
@@ -1952,8 +1971,11 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
         : "登录后自动按周期更新";
 
     const pace = getCostPaceMeta(b);
-    const elapsedDays = b.cycle_elapsed_days > 0 ? b.cycle_elapsed_days : 1;
+    const elapsedDays = b.cycle_elapsed_days;
     const fixedRef = b.fixed_cost + 1;
+    const cutoff = (date: string | null) => date ? date.slice(5).replace("-", "/") : "--";
+    const reported = (gb: number | null, cost: number | null) =>
+      esc(actualTraffic(gb) + " · " + actualCost(cost, sym));
     const earlyOverspeedMuted =
       elapsedDays < 3 &&
       b.projected_month_cost != null &&
@@ -1969,8 +1991,8 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
     const budgetDetail =
       b.dynamic_monthly_budget == null
         ? "--（需余额与到期日）"
-        : b.remaining_days != null && b.remaining_days > 0 && b.remaining_days < 30
-        ? `${sym} ${fmtCompactNum(b.dynamic_monthly_budget)} / 月（不足30天按余额封顶）`
+        : b.remaining_days != null && b.remaining_days > 0 && b.remaining_days < b.cycle_days
+        ? `${sym} ${fmtCompactNum(b.dynamic_monthly_budget)} / 月（按余额封顶）`
         : `${sym} ${fmtCompactNum(b.dynamic_monthly_budget)} / 月`;
 
     const freeSrcLabel = b.traffic_free_source === "azure_api" ? "账单识别" : "默认兜底";
@@ -1987,11 +2009,13 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
           <span class="card-title">当前流量与账单</span>
           <span class="chip ${b.traffic_used_gb != null ? "good" : "dim"}">${b.updated_at ? esc(b.updated_at) : "未刷新"}</span>
         </div>
-        <div class="info-kv"><span class="k">本周期流量</span><span class="v">${b.traffic_used_gb != null ? `${fmtCompactNum(b.traffic_used_gb)}G` : "--"} / ${fmtCompactNum(b.traffic_free_gb)}G (${freeSrcLabel})</span></div>
-        <div class="info-kv"><span class="k">本月使用</span><span class="v">${b.month_cost != null ? `${sym} ${fmtCompactNum(b.month_cost)}` : "--"} (${srcTag(b.cost_source)})</span></div>
-        <div class="info-kv"><span class="k">月固定支出</span><span class="v">${sym} ${fmtCompactNum(b.fixed_cost)} (${fixedSrcLabel})</span></div>
+        <div class="info-kv"><span class="k">本周期流量</span><span class="v">${esc(actualTraffic(b.traffic_used_gb))} / ${fmtCompactNum(b.traffic_free_gb)}G (${freeSrcLabel})</span></div>
+        <div class="info-kv"><span class="k">本月使用</span><span class="v">${esc(actualCost(b.month_cost, sym))} (${srcTag(b.cost_source)})</span></div>
+        <div class="info-kv"><span class="k">截至今日 0 时（UTC）</span><span class="v">${reported(b.traffic_before_today_gb, b.cost_before_today)}</span></div>
+        <div class="info-kv"><span class="k">今日已上报（UTC）</span><span class="v">${reported(b.traffic_today_gb, b.cost_today)}</span></div>
+        <div class="info-kv"><span class="k">月固定支出参考</span><span class="v">${sym} ${fmtCompactNum(b.fixed_cost)} (${fixedSrcLabel})</span></div>
         <div class="info-kv"><span class="k">超额流量单价</span><span class="v">${esc(egressRateText)}</span></div>
-        <div class="info-kv"><span class="k">真实余额</span><span class="v">${b.balance != null ? `${sym} ${fmtCompactNum(b.balance)}` : "--"} (${srcTag(b.balance_source)})</span></div>
+        <div class="info-kv"><span class="k">真实余额</span><span class="v">${esc(actualCost(b.balance, sym))} (${srcTag(b.balance_source)})</span></div>
         <div class="info-kv"><span class="k">到期日</span><span class="v">${esc(b.expiry_date || "--")} (${srcTag(b.expiry_source)})</span></div>
         ${b.status_note ? `<span class="field-hint">${esc(b.status_note)}</span>` : ""}
         <div class="btn-row">
@@ -2008,14 +2032,15 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
           <span class="card-title">消费节奏与动态预算</span>
           <span class="chip ${pace.chipCls}">${esc(pace.label)}</span>
         </div>
-        <div class="info-kv"><span class="k">本周期已过</span><span class="v">第 ${elapsedDays} 天</span></div>
+        <div class="info-kv"><span class="k">预测基准截至（UTC）</span><span class="v">流量 ${cutoff(b.traffic_through)} · 费用 ${cutoff(b.cost_through)}</span></div>
+        <div class="info-kv"><span class="k">本周期 ${b.cycle_days} 天</span><span class="v">流量 ${b.traffic_elapsed_days} 天 · 费用 ${elapsedDays} 天</span></div>
         <div class="info-kv"><span class="k">预计本月流量</span><span class="v">${b.projected_month_traffic_gb != null ? `${fmtCompactNum(b.projected_month_traffic_gb)}G` : "--"} / 余额可用 ${b.budget_monthly_traffic_gb != null ? `${fmtCompactNum(b.budget_monthly_traffic_gb)}G` : "--"}</span></div>
         <div class="info-kv"><span class="k">预计本月花费</span><span class="v">${
           b.projected_month_cost != null
             ? `${sym} ${fmtCompactNum(b.projected_month_cost)}（${
                 b.cost_projection_mode === "tiered"
                   ? "阶梯计费折算"
-                  : `第${elapsedDays}天线性折算`
+                  : `按 ${elapsedDays} 天日均折算`
               }）`
             : "--"
         }</span></div>
@@ -2031,7 +2056,7 @@ function renderSettings(snap: DashboardSnapshot, d: AppConfig): string {
         </div>
         ${
           earlyOverspeedMuted
-            ? `<span class="field-hint">当前为本周期第 ${elapsedDays} 天，前 2 天暂不触发超速感叹号预警，避免月初单日波动误报。</span>`
+            ? `<span class="field-hint">账单已覆盖 ${elapsedDays} 天，满 3 天后启用超速预警。</span>`
             : ""
         }
       </section>

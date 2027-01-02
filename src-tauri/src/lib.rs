@@ -2274,8 +2274,11 @@ pub fn run() {
                         Err(_) => break,
                     };
                     let interval_secs = (cfg_snap.billing.refresh_interval_hours.max(1) as i64) * 3600;
-                    let now_epoch = Utc::now().timestamp();
-                    let due = last_epoch <= 0 || (now_epoch - last_epoch) >= interval_secs;
+                    let now = Utc::now();
+                    let cycle = config::BillingCycle::new(now.date_naive(), cfg_snap.billing.traffic_billing_day);
+                    let due = cycle.needs_refresh(&prev_billing)
+                        || last_epoch <= 0
+                        || now.timestamp() - last_epoch >= interval_secs;
 
                     if logged_in
                         && due

@@ -26,7 +26,7 @@
 - **先删后建与孤儿 IP 清理**：默认采用「解绑 $\to$ 立即删除旧公网 IP $\to$ 按原区域 / SKU / 可用区新建并绑定新 IP」策略，不占双倍配额、不产生闲置 IP 费用；另支持「先建后删」模式与一键扫描清理未绑定公网 IP。
 - **双通道连通性探测、双专用端口自动注入与防误判**：支持经 Clash Verge Rev 命名管道直测指定节点访问 Google `generate_204`，也支持向 Clash 注入仅指向当前 Azure 节点的专用判定端口（`azureip-guard-probe`）独立直测；所有 `az` CLI 命令与直连基线自检经本地直连端口执行——若 Clash 中尚未配置 `DIRECT` 监听端口，启动时自动分配空闲端口并向 Clash 注入直连监听热重载生效（已有则直接复用），避免代理异常时被 TUN 规则阻断，并内置复检防抖、换后冷却与每日熔断保护。
 - **Clash Verge Rev 智能匹配与同 IP 多节点无感热重载**：绑定 VM 时按公网 IP 自动精确匹配 Clash 节点（绝不盲选无关机场节点，未匹配时安全暂停守护并清晰引导）；换 IP 后原地更新目标节点及同配置下相同公网 IP 的多协议节点（如 VLESS + Hysteria2，不产生 `.bak` 备份），通过 Mihomo 命名管道 `payload` 热重载立即生效，且仅关闭被更换节点的旧连接。
-- **流量、账单与动态预算**：实时拉取 Azure Monitor 本周期出站流量（对比每月免费 100G 额度）、账单原生币种消费、真实剩余余额与到期日，按「余额 / 剩余天数 × 30」自动测算每月可用预算并展示消费节奏预警（支持悬浮简报、超速 `!` 提示与 `1H / 4H / 12H / 1D / 3D` 定时更新）；底部一键并行检查 **AzureIP Guard** 与 **Azure CLI** 更新，支持校验 `SHA256SUMS.txt` 后自动覆盖重启。
+- **流量、账单与动态预算**：首页累计包含当日已上报的费用和出站流量，预测只使用已上报的 UTC 完整日数据。支持查看 Azure Monitor 本周期出站流量（对比每月免费 100G 额度）、账单原生币种消费、真实剩余余额与到期日，按「余额 / 剩余天数 × 实际周期天数」自动测算每月可用预算并展示消费节奏预警（支持悬浮简报、超速 `!` 提示与 `1H / 4H / 12H / 1D / 3D` 定时更新）；底部一键并行检查 **AzureIP Guard** 与 **Azure CLI** 更新，支持校验 `SHA256SUMS.txt` 后自动覆盖重启。
 
 ---
 
@@ -49,7 +49,7 @@
 
 前往 [Releases](https://github.com/zakee039/azureip/releases) 下载最新版本：
 
-- **Windows 安装包（推荐）**：`AzureIP.Guard_0.2.0_x64-setup.exe`（当前用户免管理员安装，自动创建开始菜单与卸载项）
+- **Windows 安装包（推荐）**：`AzureIP.Guard_0.2.1_x64-setup.exe`（当前用户免管理员安装，自动创建开始菜单与卸载项）
 - **单文件绿色便携版**：`azureip-guard.exe`（免安装，拷到固定目录双击即可运行，支持应用内校验自更新）
 - **完整性校验**：`SHA256SUMS.txt`
 
@@ -85,7 +85,7 @@ cd src-tauri
 cargo test
 ```
 
-推送 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`）或在 GitHub Actions 页面手动触发工作流，将自动构建并发布安装包、绿色单文件与 `SHA256SUMS.txt` 至 Releases。
+推送 `v*` 标签（如 `git tag v0.2.1 && git push origin v0.2.1`）或在 GitHub Actions 页面手动触发工作流，将自动构建并发布安装包、绿色单文件与 `SHA256SUMS.txt` 至 Releases。
 
 ---
 

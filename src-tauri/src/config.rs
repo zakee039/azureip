@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Months, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -119,13 +119,17 @@ impl Default for BillingConfig {
 pub struct BillingSnapshot {
     pub subscription_id: String,
     pub traffic_used_gb: Option<f64>,
+    pub traffic_before_today_gb: Option<f64>,
+    pub traffic_today_gb: Option<f64>,
     pub traffic_free_gb: f64,
     pub traffic_free_source: String, // "azure_api" | "config"
     pub traffic_source: String,      // "monitor" | "none"
     pub month_cost: Option<f64>,
+    pub cost_before_today: Option<f64>,
+    pub cost_today: Option<f64>,
     pub fixed_cost: f64,
     pub fixed_cost_source: String,   // "azure_api" | "fx_converted" | "usd"
-    pub cost_source: String,         // "cost_api" | "usage_api" | "estimated" | "none"
+    pub cost_source: String,         // "cost_api" | "usage_api" | "none"
     pub egress_unit_price: f64,      // effective per-GB excess egress price in native billing currency
     pub egress_unit_price_usd: f64,  // USD reference per-GB excess egress price
     pub egress_price_source: String, // "azure_api" | "official_rate"
@@ -139,6 +143,10 @@ pub struct BillingSnapshot {
     pub updated_at: String,
     pub updated_epoch: i64, // unix seconds for cross-restart interval scheduling
     pub status_note: String,
+    pub cycle_start: Option<NaiveDate>,
+    pub cycle_days: u32,
+    pub cost_through: Option<NaiveDate>,
+    pub traffic_through: Option<NaiveDate>,
     pub cycle_elapsed_days: u32,
     pub traffic_elapsed_days: u32,
     pub remaining_days: Option<i64>,
@@ -402,26 +410,79 @@ fn parse_expiry_date(raw: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(head, "%Y-%m-%d").ok()
 }
 
-pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig, today: NaiveDate) {
-    let day = cfg.traffic_billing_day.clamp(1, 28);
-    let (ty, tm) = if today.day() >= day {
-        (today.year(), today.month())
-    } else if today.month() == 1 {
-        (today.year() - 1, 12)
-    } else {
-        (today.year(), today.month() - 1)
-    };
-    let traffic_start = NaiveDate::from_ymd_opt(ty, tm, day)
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today));
-    let traffic_elapsed = (today - traffic_start).num_days().max(0) as u32 + 1;
-    snap.traffic_elapsed_days = traffic_elapsed;
+/// Azure Monitor daily buckets and usage records use UTC dates. The end is exclusive.
+#[derive(Clone, Copy)]
+pub struct BillingCycle {
+    pub start: NaiveDate,
+    pub today: NaiveDate,
+    pub days: u32,
+}
 
-    let cost_start = if snap.cost_source == "cost_api" {
-        NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today)
-    } else {
-        traffic_start
-    };
-    let elapsed = (today - cost_start).num_days().max(0) as u32 + 1;
+impl BillingCycle {
+    pub fn new(today: NaiveDate, billing_day: u32) -> Self {
+        let anchor = today.with_day(billing_day.clamp(1, 28)).unwrap();
+        let start = if anchor > today { anchor - Months::new(1) } else { anchor };
+        let days = (start + Months::new(1) - start).num_days() as u32;
+        Self { start, today, days }
+    }
+
+    pub fn needs_refresh(&self, snapshot: &BillingSnapshot) -> bool {
+        if snapshot.cycle_start != Some(self.start) {
+            return true;
+        }
+        // Today's reported amounts cannot be reused as completed-day totals after UTC midnight.
+        chrono::DateTime::from_timestamp(snapshot.updated_epoch, 0)
+            .is_none_or(|date| date.date_naive() != self.today)
+    }
+
+    pub fn includes(&self, date: NaiveDate) -> bool {
+        (self.start..self.today).contains(&date)
+    }
+
+    fn covered_days(&self, through: Option<NaiveDate>) -> u32 {
+        through.filter(|date| self.includes(*date))
+            .map(|date| (date - self.start).num_days() as u32 + 1)
+            .unwrap_or(0)
+    }
+
+    fn project(&self, amount: Option<f64>, covered: u32) -> Option<f64> {
+        let total = amount.filter(|value| value.is_finite() && covered > 0)?;
+        let remaining = self.days - covered;
+        Some(total + total / covered as f64 * remaining as f64)
+    }
+}
+
+pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig, today: NaiveDate) {
+    let cycle = BillingCycle::new(today, cfg.traffic_billing_day);
+    // Snapshots saved before the daily split lack a reliable projection baseline.
+    let legacy = (snap.month_cost.is_some() && snap.cost_before_today.is_none() && snap.cost_today.is_none())
+        || (snap.traffic_used_gb.is_some() && snap.traffic_before_today_gb.is_none() && snap.traffic_today_gb.is_none());
+    if snap.cycle_start != Some(cycle.start) || legacy || snap.cost_source == "estimated" {
+        snap.traffic_used_gb = None;
+        snap.month_cost = None;
+        snap.cost_before_today = None;
+        snap.cost_today = None;
+        snap.traffic_before_today_gb = None;
+        snap.traffic_today_gb = None;
+        snap.traffic_through = None;
+        snap.cost_through = None;
+        snap.traffic_source = "none".into();
+        snap.cost_source = "none".into();
+        snap.updated_epoch = 0;
+        snap.updated_at.clear();
+        snap.status_note.clear();
+    }
+    if snap.updated_epoch > 0 && cycle.needs_refresh(snap) {
+        snap.cost_today = None;
+        snap.traffic_today_gb = None;
+        snap.month_cost = snap.cost_before_today;
+        snap.traffic_used_gb = snap.traffic_before_today_gb;
+    }
+    snap.cycle_start = Some(cycle.start);
+    snap.cycle_days = cycle.days;
+    let traffic_elapsed = cycle.covered_days(snap.traffic_through);
+    snap.traffic_elapsed_days = traffic_elapsed;
+    let elapsed = cycle.covered_days(snap.cost_through);
     snap.cycle_elapsed_days = elapsed;
 
     let rem_days = parse_expiry_date(&snap.expiry_date).map(|exp| (exp - today).num_days());
@@ -434,8 +495,8 @@ pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig
             } else {
                 match rem_days {
                     Some(rem) if rem <= 0 => Some(0.0),
-                    Some(rem) if rem < 30 => Some((bal * 100.0).round() / 100.0),
-                    Some(rem) => Some(((bal / rem as f64) * 30.0 * 100.0).round() / 100.0),
+                    Some(rem) if rem < i64::from(cycle.days) => Some((bal * 100.0).round() / 100.0),
+                    Some(rem) => Some(((bal / rem as f64) * f64::from(cycle.days) * 100.0).round() / 100.0),
                     None => None,
                 }
             }
@@ -443,12 +504,8 @@ pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig
         _ => None,
     };
 
-    snap.projected_month_traffic_gb = match snap.traffic_used_gb {
-        Some(gb) if gb.is_finite() => {
-            Some(((gb / traffic_elapsed as f64) * 30.0 * 100.0).round() / 100.0)
-        }
-        _ => None,
-    };
+    snap.projected_month_traffic_gb = cycle.project(snap.traffic_before_today_gb, traffic_elapsed)
+        .map(|gb| (gb * 100.0).round() / 100.0);
 
     let effective_fx = if snap.raw_currency.eq_ignore_ascii_case("USD") {
         1.0
@@ -488,10 +545,7 @@ pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig
         _ => None,
     };
 
-    let a_linear = match snap.month_cost {
-        Some(b) if b.is_finite() => Some((b / elapsed as f64) * 30.0),
-        _ => None,
-    };
+    let a_linear = cycle.project(snap.cost_before_today, elapsed);
     let a_tiered = match snap.projected_month_traffic_gb {
         Some(proj_gb) if proj_gb.is_finite() => {
             let excess_proj = (proj_gb - free_gb).max(0.0);
@@ -513,7 +567,7 @@ pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig
             snap.projected_month_cost = Some((lin * 100.0).round() / 100.0);
             snap.cost_projection_mode = "linear".into();
         }
-        (None, Some(tier)) if snap.month_cost.is_some() => {
+        (None, Some(tier)) => {
             snap.projected_month_cost = Some((tier * 100.0).round() / 100.0);
             snap.cost_projection_mode = "tiered".into();
         }
@@ -532,7 +586,7 @@ pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig
                 snap.estimated_runway_days = None;
                 snap.estimated_exhaust_date.clear();
             } else {
-                let daily_burn = a / 30.0;
+                let daily_burn = a / f64::from(cycle.days);
                 let days = (bal / daily_burn).floor().clamp(0.0, 36500.0) as i64;
                 snap.estimated_runway_days = Some(days);
                 snap.estimated_exhaust_date = today
@@ -568,7 +622,7 @@ pub fn recompute_billing_pace_at(snap: &mut BillingSnapshot, cfg: &BillingConfig
 }
 
 pub fn recompute_billing_pace(snap: &mut BillingSnapshot, cfg: &BillingConfig) {
-    recompute_billing_pace_at(snap, cfg, Local::now().date_naive());
+    recompute_billing_pace_at(snap, cfg, Utc::now().date_naive());
 }
 
 pub fn runtime_log_path() -> PathBuf {
@@ -789,6 +843,8 @@ mod tests {
     ) -> BillingSnapshot {
         BillingSnapshot {
             traffic_used_gb: traffic_gb,
+            traffic_before_today_gb: traffic_gb,
+            cost_before_today: month_cost,
             traffic_free_gb: free_gb,
             month_cost,
             fixed_cost,
@@ -804,6 +860,117 @@ mod tests {
         }
     }
 
+    fn through_yesterday(snap: &mut BillingSnapshot, cfg: &BillingConfig, today: NaiveDate) {
+        snap.cycle_start = Some(BillingCycle::new(today, cfg.traffic_billing_day).start);
+        snap.traffic_through = today.pred_opt();
+        snap.cost_through = today.pred_opt();
+        recompute_billing_pace_at(snap, cfg, today);
+    }
+
+    #[test]
+    fn projections_follow_each_last_reported_day_and_real_period_length() {
+        let cfg = BillingConfig::default();
+        let mut snap = make_snap(Some(2.39), 115.0, Some(1.63), 24.11, None, "");
+        let jan2 = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        through_yesterday(&mut snap, &cfg, jan2);
+        assert_eq!(snap.projected_month_traffic_gb, Some(74.09));
+        assert_eq!(snap.projected_month_cost, Some(50.53));
+
+        // On Jan 4 traffic includes Jan 3, costs and their cached denominator still end Jan 1.
+        let jan4 = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
+        snap.traffic_through = jan4.pred_opt();
+        snap.traffic_used_gb = Some(6.0);
+        snap.traffic_before_today_gb = Some(6.0);
+        recompute_billing_pace_at(&mut snap, &cfg, jan4);
+        assert_eq!(snap.projected_month_traffic_gb, Some(62.0));
+        assert_eq!(snap.projected_month_cost, Some(50.53));
+        assert_eq!(snap.cycle_elapsed_days, 1);
+
+        for (year, month, days) in [(2027, 2, 28), (2028, 2, 29), (2027, 4, 30), (2027, 12, 31)] {
+            let date = NaiveDate::from_ymd_opt(year, month, days).unwrap();
+            let mut s = make_snap(Some(2.0 * (days - 1) as f64), 115.0,
+                Some((days - 1) as f64), 0.0, Some(100.0), "");
+            through_yesterday(&mut s, &cfg, date);
+            assert_eq!(s.projected_month_traffic_gb, Some(2.0 * days as f64));
+            assert_eq!(s.projected_month_cost, Some(days as f64));
+            assert_eq!(s.estimated_runway_days, Some(100));
+        }
+    }
+
+    #[test]
+    fn first_day_reports_current_totals_without_forecasting() {
+        let cfg = BillingConfig::default();
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let mut snap = BillingSnapshot {
+            cycle_start: Some(today),
+            cost_today: Some(0.13),
+            month_cost: Some(0.13),
+            traffic_today_gb: Some(1.4),
+            traffic_used_gb: Some(1.4),
+            ..Default::default()
+        };
+        recompute_billing_pace_at(&mut snap, &cfg, today);
+        assert_eq!(snap.traffic_used_gb, Some(1.4));
+        assert_eq!(snap.month_cost, Some(0.13));
+        assert_eq!(snap.projected_month_cost, None);
+        assert_eq!(snap.projected_month_traffic_gb, None);
+        assert_eq!(snap.cycle_elapsed_days, 0);
+    }
+
+    #[test]
+    fn partial_today_changes_display_only() {
+        let cfg = BillingConfig::default();
+        let mut s = make_snap(Some(2.39), 115.0, Some(1.63), 24.11, None, "");
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        s.month_cost = Some(1.76);
+        s.cost_today = Some(0.13);
+        s.traffic_used_gb = Some(5.39);
+        s.traffic_today_gb = Some(3.0);
+        s.updated_epoch = today.and_hms_opt(10, 0, 0).unwrap().and_utc().timestamp();
+        through_yesterday(&mut s, &cfg, today);
+        assert_eq!(s.month_cost, Some(1.76));
+        assert_eq!(s.traffic_used_gb, Some(5.39));
+        assert_eq!(s.projected_month_cost, Some(50.53));
+        assert_eq!(s.projected_month_traffic_gb, Some(74.09));
+
+        let tomorrow = today.succ_opt().unwrap();
+        recompute_billing_pace_at(&mut s, &cfg, tomorrow);
+        assert_eq!(s.cost_today, None);
+        assert_eq!(s.traffic_today_gb, None);
+        assert_eq!(s.month_cost, Some(1.63));
+        assert!(BillingCycle::new(tomorrow, 1).needs_refresh(&s));
+    }
+
+    #[test]
+    fn unavailable_bill_keeps_the_estimate_out_of_actual_spend() {
+        let cfg = BillingConfig::default();
+        let mut snap = make_snap(Some(2.0), 115.0, None, 24.30, Some(100.0), "");
+        snap.cost_source = "none".into();
+        through_yesterday(&mut snap, &cfg, NaiveDate::from_ymd_opt(2027, 1, 2).unwrap());
+        assert_eq!(snap.month_cost, None);
+        assert_eq!(snap.projected_month_cost, Some(24.30));
+    }
+
+    #[test]
+    fn custom_cycle_crosses_year_and_resets_on_billing_day() {
+        let cfg = BillingConfig { traffic_billing_day: 15, ..Default::default() };
+        let mut snap = make_snap(Some(18.0), 115.0, Some(18.0), 0.0, None, "");
+        snap.cost_source = "cost_api".into();
+        through_yesterday(&mut snap, &cfg, NaiveDate::from_ymd_opt(2027, 1, 2).unwrap());
+        assert_eq!(snap.cycle_elapsed_days, 18);
+        assert_eq!(snap.projected_month_cost, Some(31.0));
+        assert_eq!(snap.projected_month_traffic_gb, Some(31.0));
+        recompute_billing_pace_at(&mut snap, &cfg, NaiveDate::from_ymd_opt(2027, 1, 15).unwrap());
+        assert_eq!(snap.cycle_elapsed_days, 0);
+        let start = snap.cycle_start.unwrap();
+        snap.updated_epoch = start.and_hms_opt(10, 0, 0).unwrap().and_utc().timestamp();
+        assert!(!BillingCycle::new(start, 15).needs_refresh(&snap));
+        assert!(BillingCycle::new(start.succ_opt().unwrap(), 15).needs_refresh(&snap));
+        assert_eq!(snap.projected_month_cost, None);
+        assert_eq!(snap.projected_month_traffic_gb, None);
+        assert!(!snap.cost_overspeed);
+    }
+
     #[test]
     fn test_cost_pace_normal_warn_overspeed_and_red() {
         let cfg = BillingConfig {
@@ -812,63 +979,55 @@ mod tests {
         };
         let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
 
-        // 1. Tiered consistency: traffic 132.3G (proj 136.86G > 133.1G budget) => tiered cost 41.60 > 38.64 => warn + overspeed (!)
         let mut s = make_snap(Some(132.3), 115.0, Some(32.1), 24.12, Some(329.7), "2027-09-11");
-        recompute_billing_pace_at(&mut s, &cfg, today);
-        assert_eq!(s.cycle_elapsed_days, 29);
-        assert_eq!(s.traffic_elapsed_days, 29);
+        through_yesterday(&mut s, &cfg, today);
+        assert_eq!(s.cycle_elapsed_days, 28);
+        assert_eq!(s.traffic_elapsed_days, 28);
         assert_eq!(s.remaining_days, Some(256));
-        assert_eq!(s.dynamic_monthly_budget, Some(38.64));
-        assert_eq!(s.projected_month_traffic_gb, Some(136.86));
-        assert_eq!(s.budget_monthly_traffic_gb, Some(133.2));
-        assert_eq!(s.projected_month_cost, Some(41.6));
+        assert_eq!(s.dynamic_monthly_budget, Some(39.92));
+        assert_eq!(s.projected_month_traffic_gb, Some(146.48));
+        assert_eq!(s.budget_monthly_traffic_gb, Some(134.8));
+        assert_eq!(s.projected_month_cost, Some(49.29));
         assert_eq!(s.cost_projection_mode, "tiered");
         assert_eq!(s.cost_level, "warn");
         assert!(s.cost_overspeed);
 
-        // 2. Within budget (traffic 120G -> proj 124.14G < 133.2G, tiered cost 31.43 < 38.64) => warn, NO overspeed
         let mut s_ok = make_snap(Some(120.0), 115.0, Some(27.0), 24.12, Some(329.7), "2027-09-11");
-        recompute_billing_pace_at(&mut s_ok, &cfg, today);
+        through_yesterday(&mut s_ok, &cfg, today);
         assert_eq!(s_ok.cost_level, "warn");
         assert!(!s_ok.cost_overspeed);
 
-        // 3. Normal (within free traffic & projected < fixed + 1): day 20, traffic=50G (proj 75G <= 115G), b=16.0 => normal
         let day20 = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
-        let mut s_norm = make_snap(Some(50.0), 115.0, Some(16.0), 24.3, Some(330.4), "2027-09-11");
-        recompute_billing_pace_at(&mut s_norm, &cfg, day20);
+        let mut s_norm = make_snap(Some(50.0), 115.0, Some(14.0), 24.3, Some(330.4), "2027-09-11");
+        through_yesterday(&mut s_norm, &cfg, day20);
         assert_eq!(s_norm.projected_month_cost, Some(24.3));
         assert_eq!(s_norm.cost_level, "normal");
         assert!(!s_norm.cost_overspeed);
 
-        // 4. Non-traffic overspend still caught by linear max(): day 15, low traffic (20G), high cost (22.0 -> linear 44.0 > c) => warn + overspeed (!)
         let day15 = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
         let mut s_fast = make_snap(Some(20.0), 115.0, Some(22.0), 24.3, Some(330.4), "2027-09-11");
-        recompute_billing_pace_at(&mut s_fast, &cfg, day15);
+        through_yesterday(&mut s_fast, &cfg, day15);
         assert_eq!(s_fast.cost_projection_mode, "linear");
-        assert_eq!(s_fast.projected_month_cost, Some(44.0));
+        assert_eq!(s_fast.projected_month_cost, Some(48.71));
         assert_eq!(s_fast.cost_level, "warn");
         assert!(s_fast.cost_overspeed);
 
-        // 5. High priority red: actual spend b > c (even when traffic is low)
         let mut s_red = make_snap(Some(10.0), 115.0, Some(12.0), 24.3, Some(10.0), "2027-01-18");
-        recompute_billing_pace_at(&mut s_red, &cfg, today);
+        through_yesterday(&mut s_red, &cfg, today);
         assert_eq!(s_red.remaining_days, Some(20));
-        // < 30 days remaining caps dynamic budget at remaining balance (10.0)
         assert_eq!(s_red.dynamic_monthly_budget, Some(10.0));
         assert_eq!(s_red.cost_level, "bad");
         assert!(s_red.cost_overspeed);
 
-        // 6. Early month guard (day 1-2): b=4.0, a=60.0 > c => warn, no overspeed alarm yet
         let day2 = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
         let mut s_early = make_snap(Some(10.0), 115.0, Some(4.0), 24.3, Some(330.4), "2027-09-11");
-        recompute_billing_pace_at(&mut s_early, &cfg, day2);
-        assert_eq!(s_early.cycle_elapsed_days, 2);
+        through_yesterday(&mut s_early, &cfg, day2);
+        assert_eq!(s_early.cycle_elapsed_days, 1);
         assert_eq!(s_early.cost_level, "warn");
         assert!(!s_early.cost_overspeed);
 
-        // 7. Missing expiry date => c is None, never falsely red or overspeed
         let mut s_no_exp = make_snap(Some(132.3), 115.0, Some(99.0), 24.3, Some(330.4), "");
-        recompute_billing_pace_at(&mut s_no_exp, &cfg, today);
+        through_yesterday(&mut s_no_exp, &cfg, today);
         assert_eq!(s_no_exp.dynamic_monthly_budget, None);
         assert_eq!(s_no_exp.cost_level, "warn");
         assert!(!s_no_exp.cost_overspeed);
